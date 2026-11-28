@@ -1371,10 +1371,42 @@ fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     }
 }
 
+/// The name a user's one copy of the program is known by to the others.
+/// `VOICE_ISOLATOR_INSTANCE` adds to it, for a copy under test that must not
+/// meet the one in use.
+#[cfg(windows)]
+fn instance_name() -> String {
+    let user: String = std::env::var("USERNAME")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let extra = std::env::var("VOICE_ISOLATOR_INSTANCE").unwrap_or_default();
+    format!("Local\\VoiceIsolator.Gui.{user}{extra}")
+}
+
 fn main() -> eframe::Result {
-    // the self-check is a window on its own: no tray, nothing kept running
+    // the self-check is a window on its own: no tray, nothing kept running,
+    // and it runs beside a copy of the program that is in use
     let self_check = std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_some();
-    let start_hidden = cfg!(windows) && !self_check && std::env::args().any(|a| a == "--minimized");
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    let start_hidden = cfg!(windows) && !self_check && minimized;
+    // one copy per user: a second one asks the first for its window and
+    // leaves (when started for the tray it just leaves)
+    #[cfg(windows)]
+    let mut instance = None;
+    #[cfg(windows)]
+    if !self_check {
+        match win::claim_instance(&instance_name()) {
+            win::Claim::First(first) => instance = Some(first),
+            win::Claim::Second => {
+                if !minimized {
+                    win::signal_instance(&instance_name());
+                }
+                return Ok(());
+            }
+        }
+    }
     let picture = egui::IconData {
         rgba: icon::rgba(TrayState::Running, 64),
         width: 64,
@@ -1412,6 +1444,7 @@ fn main() -> eframe::Result {
                     window,
                     cc.egui_ctx.clone(),
                     visible,
+                    instance.take(),
                 )),
                 _ => None,
             };

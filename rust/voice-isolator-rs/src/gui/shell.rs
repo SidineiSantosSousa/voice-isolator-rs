@@ -113,11 +113,12 @@ impl Shell {
         window: isize,
         ctx: egui::Context,
         visible: Arc<AtomicBool>,
+        instance: Option<win::Instance>,
     ) -> Shell {
         let (alive, stop) = (Arc::new(AtomicBool::new(false)), Arc::default());
         let thread = {
             let (visible, alive, stop) = (visible.clone(), alive.clone(), Arc::clone(&stop));
-            std::thread::spawn(move || run(core, window, ctx, visible, alive, stop))
+            std::thread::spawn(move || run(core, window, ctx, visible, alive, stop, instance))
         };
         Shell {
             window,
@@ -155,6 +156,7 @@ fn run(
     visible: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    instance: Option<win::Instance>,
 ) {
     let mut shown = lock(&core).tray_view();
     let items = Items::new();
@@ -211,6 +213,10 @@ fn run(
     win::pump(TICK, || {
         if stop.load(Ordering::Relaxed) {
             return false;
+        }
+        // another copy of the program was started: it asked for the window
+        if instance.as_ref().is_some_and(|i| i.signalled()) {
+            show(window, &visible, &ctx);
         }
         if quit.load(Ordering::Relaxed) {
             // ends the session and waits: the microphone is back before the
