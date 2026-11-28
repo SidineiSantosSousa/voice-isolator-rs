@@ -745,6 +745,7 @@ impl Gui {
     fn apply_controls(&self) {
         self.controls.set_muted(self.muted);
         self.controls.set_bypass(self.bypass);
+        self.controls.set_intensity(self.options.intensity);
         let rehearsal = self
             .self_check
             .as_ref()
@@ -1274,10 +1275,25 @@ impl Gui {
     }
 
     /// The page of options: how the program behaves as one that stays
-    /// running. A change is saved as it is made.
+    /// running, in groups. A change is saved as it is made.
     fn options_ui(&mut self, ui: &mut egui::Ui) {
         let before = self.options.clone();
         ui.add_space(6.0);
+        self.startup_options(ui);
+        ui.add_space(8.0);
+        self.tray_options(ui);
+        ui.add_space(8.0);
+        self.recovery_options(ui);
+        ui.add_space(8.0);
+        self.hotkey_options(ui);
+        ui.add_space(8.0);
+        self.audio_options(ui);
+        if self.options != before {
+            self.save_settings();
+        }
+    }
+
+    fn startup_options(&mut self, ui: &mut egui::Ui) {
         ui.strong(self.tr("Inicialização", "Startup"));
         // the box shows what Windows will do, which Settings can change too
         self.read_startup();
@@ -1310,7 +1326,31 @@ impl Gui {
             "Se o microfone, o cabo ou a GPU ainda não estiverem prontos, o programa espera por eles: não troca por outros.",
             "If the microphone, the cable or the GPU is not ready yet, the program waits for it: it does not take another.",
         ));
-        ui.add_space(8.0);
+    }
+
+    fn tray_options(&mut self, ui: &mut egui::Ui) {
+        ui.strong(self.tr("Bandeja", "Tray"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.tr("Ao fechar a janela:", "When the window is closed:"));
+            let (tray, quit) = (
+                self.tr("Minimizar para a bandeja", "Minimize to the tray"),
+                self.tr("Sair", "Quit"),
+            );
+            ui.radio_value(&mut self.options.close_to_tray, true, tray);
+            ui.radio_value(&mut self.options.close_to_tray, false, quit);
+        });
+        let label = self.tr(
+            "Minimizar para a bandeja ao minimizar",
+            "Minimize to the tray when minimized",
+        );
+        ui.checkbox(&mut self.options.minimize_to_tray, label);
+        ui.small(self.tr(
+            "Na bandeja a sessão continua, e o microfone do Windows também. \"Sair\", no menu do ícone, encerra tudo.",
+            "In the tray the session goes on, and so does the Windows microphone. \"Quit\", in the icon's menu, ends it all.",
+        ));
+    }
+
+    fn recovery_options(&mut self, ui: &mut egui::Ui) {
         ui.strong(self.tr("Recuperação", "Recovery"));
         let label = self.tr(
             "Reiniciar a sessão se ela cair",
@@ -1323,7 +1363,9 @@ impl Gui {
             "As tentativas esperam 2, 5, 15 e 30 s, depois 1 min, e param no botão Cancelar. Uma notificação na queda e uma na volta.",
             "The tries wait 2, 5, 15 and 30 s, then 1 min, and end with the Cancel button. One notification at the fall and one when it is back.",
         ));
-        ui.add_space(8.0);
+    }
+
+    fn hotkey_options(&mut self, ui: &mut egui::Ui) {
         ui.strong(self.tr("Atalhos", "Hotkeys"));
         let names = [
             self.tr("Ligar/Desligar", "Turn on/off"),
@@ -1357,29 +1399,32 @@ impl Gui {
             "Valem com qualquer programa na frente. Em branco: sem atalho.",
             "They work whatever program is in front. Blank: no hotkey.",
         ));
-        ui.add_space(8.0);
-        ui.strong(self.tr("Bandeja", "Tray"));
-        ui.horizontal_wrapped(|ui| {
-            ui.label(self.tr("Ao fechar a janela:", "When the window is closed:"));
-            let (tray, quit) = (
-                self.tr("Minimizar para a bandeja", "Minimize to the tray"),
-                self.tr("Sair", "Quit"),
+    }
+
+    fn audio_options(&mut self, ui: &mut egui::Ui) {
+        ui.strong(self.tr("Áudio", "Audio"));
+        ui.horizontal(|ui| {
+            ui.label(self.tr("Intensidade da remoção", "Strength of the removal"));
+            ui.add(
+                egui::Slider::new(&mut self.options.intensity, 0.0..=1.0)
+                    .custom_formatter(|v, _| format!("{:.0}%", 100.0 * v))
+                    .custom_parser(|text| {
+                        text.trim()
+                            .trim_end_matches('%')
+                            .parse::<f64>()
+                            .ok()
+                            .map(|v| v / 100.0)
+                    }),
             );
-            ui.radio_value(&mut self.options.close_to_tray, true, tray);
-            ui.radio_value(&mut self.options.close_to_tray, false, quit);
         });
-        let label = self.tr(
-            "Minimizar para a bandeja ao minimizar",
-            "Minimize to the tray when minimized",
-        );
-        ui.checkbox(&mut self.options.minimize_to_tray, label);
         ui.small(self.tr(
-            "Na bandeja a sessão continua, e o microfone do Windows também. \"Sair\", no menu do ícone, encerra tudo.",
-            "In the tray the session goes on, and so does the Windows microphone. \"Quit\", in the icon's menu, ends it all.",
+            "100%: só a voz, como sempre. Menos: parte do que foi removido volta, o que soa mais natural quando há pouco ruído. Vale na hora, com a sessão rodando.",
+            "100%: the voice alone, as always. Less: part of what was removed comes back, which sounds more natural where there is little noise. It takes effect at once, with the session running.",
         ));
-        if self.options != before {
-            self.save_settings();
-        }
+        ui.small(self.tr(
+            "\"Ouvir a saída\", com o seu volume, fica na página principal.",
+            "\"Listen to the output\", with its volume, is on the main page.",
+        ));
     }
 
     /// Everything the window shows, top to bottom.
@@ -2034,6 +2079,20 @@ mod tests {
         let mut again = gui();
         again.read_settings(&g.settings_text());
         assert_eq!(again.options.hotkeys, g.options.hotkeys);
+    }
+
+    #[test]
+    fn the_strength_of_the_removal_reaches_the_session_and_is_kept() {
+        let mut g = gui();
+        // as it always was until it is changed
+        g.tick();
+        assert_eq!(g.controls.intensity(), 1.0);
+        g.options.intensity = 0.4;
+        g.tick();
+        assert_eq!(g.controls.intensity(), 0.4);
+        let mut again = gui();
+        again.read_settings(&g.settings_text());
+        assert_eq!(again.options.intensity, 0.4);
     }
 
     #[test]

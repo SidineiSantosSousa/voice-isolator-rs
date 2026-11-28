@@ -58,6 +58,9 @@ pub struct Options {
     /// The global hotkeys, as text ("Ctrl+Alt+M"), in the order of
     /// `HotkeyAction::ALL`; empty for none, which is the default.
     pub hotkeys: [String; 3],
+    /// How much of what the model removes stays removed, 0 to 1: at 1, the
+    /// default, the output is the voice alone, as it always was.
+    pub intensity: f32,
 }
 
 impl Default for Options {
@@ -72,6 +75,7 @@ impl Default for Options {
             auto_restart: true,
             notify_errors: true,
             hotkeys: Default::default(),
+            intensity: 1.0,
         }
     }
 }
@@ -96,6 +100,7 @@ impl Options {
             "auto_start" => self.auto_start = flag(value),
             "auto_restart" => self.auto_restart = flag(value),
             "notify_errors" => self.notify_errors = flag(value),
+            "intensity" => self.intensity = value.parse().map_or(1.0, |v: f32| v.clamp(0.0, 1.0)),
             other => match HOTKEY_KEYS.iter().position(|k| *k == other) {
                 Some(i) => self.hotkeys[i] = value.trim().to_string(),
                 None => return false,
@@ -114,7 +119,7 @@ impl Options {
         format!(
             "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n\
              start_with_windows={}\nstart_minimized={}\nauto_start={}\n\
-             auto_restart={}\nnotify_errors={}\n{hotkeys}",
+             auto_restart={}\nnotify_errors={}\nintensity={:.2}\n{hotkeys}",
             u8::from(self.close_to_tray),
             u8::from(self.minimize_to_tray),
             u8::from(self.tray_notice_shown),
@@ -123,6 +128,7 @@ impl Options {
             u8::from(self.auto_start),
             u8::from(self.auto_restart),
             u8::from(self.notify_errors),
+            self.intensity,
         )
     }
 }
@@ -153,6 +159,7 @@ mod tests {
             auto_restart: false,
             notify_errors: false,
             hotkeys: ["Ctrl+Alt+L".into(), String::new(), "F9".into()],
+            intensity: 0.65,
         };
         assert_eq!(read_all(&changed.lines()), changed);
         assert_eq!(read_all(&Options::default().lines()), Options::default());
@@ -169,5 +176,10 @@ mod tests {
         assert!(!o.start_with_windows && o.start_minimized && !o.auto_start);
         assert!(o.auto_restart && o.notify_errors);
         assert!(o.hotkeys.iter().all(String::is_empty));
+        assert_eq!(o.intensity, 1.0);
+        // a value that is not a number, or out of range, is the nearest sense
+        assert_eq!(read_all("intensity=abc\n").intensity, 1.0);
+        assert_eq!(read_all("intensity=7\n").intensity, 1.0);
+        assert_eq!(read_all("intensity=-1\n").intensity, 0.0);
     }
 }
