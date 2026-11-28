@@ -10,7 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use voice_isolator::backend::hip;
@@ -55,6 +55,10 @@ struct Gui {
     input_level: f32,
     output_level: f32,
     self_check: Option<SelfCheck>,
+    /// Since when the processor has been slower than real time, if it is.
+    overloaded_since: Option<Instant>,
+    /// The model to start again with, once the session being stopped ends.
+    switch_to: Option<EngineKind>,
 }
 
 fn system_is_portuguese() -> bool {
@@ -125,6 +129,8 @@ impl Gui {
             input_level: 0.0,
             output_level: 0.0,
             self_check: None,
+            overloaded_since: None,
+            switch_to: None,
         }
     }
 
@@ -279,6 +285,7 @@ impl Gui {
         };
         let wake = ctx.clone();
         self.status = None;
+        self.overloaded_since = None;
         self.phase = Phase::Starting;
         self.session = Some(LiveSession::start(settings, move || wake.request_repaint()));
     }
@@ -310,6 +317,8 @@ impl Gui {
                 SessionMessage::Event(LiveEvent::Status(s)) => {
                     self.input_level = self.input_level.max(meter(s.input_peak));
                     self.output_level = self.output_level.max(meter(s.output_peak));
+                    self.overloaded_since =
+                        overload_start(self.overloaded_since, s.load, Instant::now());
                     self.status = Some(s);
                 }
                 SessionMessage::Finished(error) => {
@@ -317,9 +326,22 @@ impl Gui {
                     // microphone restored before the window says "stopped"
                     self.session = None;
                     self.status = None;
+                    self.overloaded_since = None;
+                    if error.is_some() {
+                        self.switch_to = None;
+                    }
                     self.phase = error.map_or(Phase::Idle, Phase::Failed);
                 }
             }
+        }
+    }
+
+    /// Stops the running session and starts it again with another model:
+    /// `draw` starts the new one once the old one has ended.
+    fn switch_model(&mut self, engine: EngineKind) {
+        self.switch_to = Some(engine);
+        if let Some(session) = &self.session {
+            session.stop();
         }
     }
 
@@ -574,26 +596,48 @@ impl Gui {
                 self.tr("blocos de", "chunks of"),
                 s.chunk_ms
             ));
-            match s.verdict {
-                Verdict::Ok => {}
-                Verdict::Uneven => {
-                    ui.colored_label(
-                        YELLOW,
+            if overloaded(self.overloaded_since, Instant::now(), s.verdict) {
+                // the processor cannot keep up: say so in words, and for the
+                // heavy model offer the way out
+                let heavy = self.engine == EngineKind::VoiceIsolator;
+                ui.add_space(4.0);
+                ui.colored_label(
+                    RED,
+                    if heavy {
                         self.tr(
-                            "O processador travou por instantes.",
-                            "The processor stalled for a moment.",
-                        ),
-                    );
-                }
-                Verdict::TooSlow => {
-                    ui.colored_label(
-                        RED,
+                            "Este processador não dá conta do modelo Voice Isolator em tempo real: a voz sai cortada.",
+                            "This processor cannot run the Voice Isolator model in real time: the voice comes out broken.",
+                        )
+                    } else {
                         self.tr(
                             "Lento demais para tempo real: escolha um processador mais rápido.",
                             "Too slow for real time: choose a faster processor.",
-                        ),
-                    );
+                        )
+                    },
+                );
+                if heavy {
+                    ui.horizontal(|ui| {
+                        let label = self.tr(
+                            "Trocar para o modelo leve (DTLN)",
+                            "Switch to the light model (DTLN)",
+                        );
+                        if ui.button(label).clicked() {
+                            self.switch_model(EngineKind::Dtln);
+                        }
+                        ui.small(self.tr(
+                            "ou pare e escolha uma GPU mais rápida",
+                            "or stop and choose a faster GPU",
+                        ));
+                    });
                 }
+            } else if s.verdict == Verdict::Uneven {
+                ui.colored_label(
+                    YELLOW,
+                    self.tr(
+                        "O processador travou por instantes.",
+                        "The processor stalled for a moment.",
+                    ),
+                );
             }
         }
     }
@@ -607,8 +651,18 @@ impl Gui {
         let elapsed = check.begun.elapsed().as_secs_f64();
         let start_now = !check.started;
         check.started = true;
+        let wait = if check.press_switch { 16.0 } else { 9.0 };
         let request_now = !check.requested
-            && (elapsed > 9.0 || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_))));
+            && (elapsed > wait || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_))));
+        let press_now = check.press_switch
+            && !check.pressed
+            && self.engine == EngineKind::VoiceIsolator
+            && self
+                .status
+                .is_some_and(|s| overloaded(self.overloaded_since, Instant::now(), s.verdict));
+        if press_now {
+            check.pressed = true;
+        }
         if request_now {
             check.requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
@@ -616,6 +670,9 @@ impl Gui {
         let png = check.png.clone();
         if start_now {
             self.start(ctx);
+        }
+        if press_now {
+            self.switch_model(EngineKind::Dtln);
         }
         let image = ctx.input(|i| {
             i.raw.events.iter().find_map(|e| match e {
@@ -645,6 +702,13 @@ impl Gui {
 
     fn draw(&mut self, ctx: &egui::Context) {
         self.poll();
+        // a switch of model asked for while a session ran: start it again
+        if self.session.is_none() {
+            if let Some(engine) = self.switch_to.take() {
+                self.engine = engine;
+                self.start(ctx);
+            }
+        }
         // the meters fall back between reports
         self.input_level *= 0.92;
         self.output_level *= 0.92;
@@ -710,6 +774,26 @@ impl Gui {
     }
 }
 
+/// How long the load must stay above real time before the window says so:
+/// a single slow block is not an overloaded processor.
+const OVERLOAD_AFTER: Duration = Duration::from_secs(2);
+
+/// Since when the processor has been slower than real time, given the load
+/// just reported.
+fn overload_start(since: Option<Instant>, load: f64, now: Instant) -> Option<Instant> {
+    if load >= 1.0 {
+        since.or(Some(now))
+    } else {
+        None
+    }
+}
+
+/// Whether to tell the user the processor cannot keep up: the load has been
+/// above real time for a while, or the session itself reported it.
+fn overloaded(since: Option<Instant>, now: Instant, verdict: Verdict) -> bool {
+    verdict == Verdict::TooSlow || since.is_some_and(|t| now.duration_since(t) >= OVERLOAD_AFTER)
+}
+
 /// The self-check (`VOICE_ISOLATOR_GUI_SELFCHECK=<png path>`): the window
 /// opens without taking the focus, starts a session with the saved choices,
 /// saves a picture of itself after a few seconds and closes. It is how the
@@ -720,6 +804,10 @@ struct SelfCheck {
     /// (`VOICE_ISOLATOR_GUI_SELFCHECK_INPUT`), so the check does not depend
     /// on someone speaking.
     input_file: Option<String>,
+    /// Press the "switch to the light model" button when it appears
+    /// (`VOICE_ISOLATOR_GUI_SELFCHECK_SWITCH`), and take the picture later.
+    press_switch: bool,
+    pressed: bool,
     begun: std::time::Instant,
     started: bool,
     requested: bool,
@@ -735,6 +823,8 @@ impl SelfCheck {
             input_file: std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_INPUT")
                 .ok()
                 .filter(|p| !p.is_empty()),
+            press_switch: std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK_SWITCH").is_some(),
+            pressed: false,
             begun: std::time::Instant::now(),
             started: false,
             requested: false,
@@ -921,6 +1011,66 @@ mod tests {
                 });
                 assert!(frame(&mut g) > 0);
             }
+        }
+    }
+
+    #[test]
+    fn an_overload_is_reported_after_two_seconds_above_real_time() {
+        let t0 = Instant::now();
+        // above real time: the clock starts, and keeps its start
+        let since = overload_start(None, 2.98, t0);
+        assert_eq!(since, Some(t0));
+        assert_eq!(
+            overload_start(since, 1.2, t0 + Duration::from_secs(1)),
+            Some(t0)
+        );
+        // not yet, then yes
+        assert!(!overloaded(
+            since,
+            t0 + Duration::from_millis(500),
+            Verdict::Ok
+        ));
+        assert!(overloaded(since, t0 + Duration::from_secs(3), Verdict::Ok));
+        // back under real time: forgotten
+        assert_eq!(
+            overload_start(since, 0.6, t0 + Duration::from_secs(3)),
+            None
+        );
+        assert!(!overloaded(
+            None,
+            t0 + Duration::from_secs(9),
+            Verdict::Uneven
+        ));
+        // the session's own verdict needs no wait
+        assert!(overloaded(None, t0, Verdict::TooSlow));
+
+        // both wordings draw: the heavy model with its button, a light one without
+        let mut g = gui();
+        g.phase = Phase::Running(Box::new(LiveInfo {
+            input: "Microfone (USB)".into(),
+            input_rate: 48000,
+            input_channels: 1,
+            output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            output_rate: 48000,
+            output_channels: 2,
+            processor: "rocm:1 (Test)".into(),
+            algorithmic_latency_ms: 42.7,
+            microphone: None,
+        }));
+        g.status = Some(LiveStatus {
+            load: 2.98,
+            queue_ms: 80.0,
+            chunk_ms: 80.0,
+            gaps: 0,
+            dropped_input_s: 0.0,
+            dropped_output_s: 0.0,
+            input_peak: 0.3,
+            output_peak: 0.2,
+            verdict: Verdict::TooSlow,
+        });
+        for engine in [EngineKind::VoiceIsolator, EngineKind::Dtln] {
+            g.engine = engine;
+            assert!(frame(&mut g) > 0);
         }
     }
 
