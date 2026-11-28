@@ -22,5 +22,21 @@ References:
 - H. Schröter, T. Rosenkranz, A. N. Escalante-B. and A. Maier, "DeepFilterNet:
   Perceptually Motivated Real-Time Speech Enhancement", Interspeech 2023.
 
+## In the installer only
+
+The installer package (`installer/build-msi.ps1`) also carries, unmodified, the open-source ROCm libraries the
+GPU backend loads, taken from an installed AMD HIP SDK, each with its licence in the package's `licenses`
+folder:
+
+| What | Project | Licence |
+|---|---|---|
+| `hiprtc`, `hiprtc-builtins` | [ROCm/HIP](https://github.com/ROCm/HIP), Advanced Micro Devices | MIT |
+| `amd_comgr` | [ROCm/llvm-project](https://github.com/ROCm/llvm-project) (`amd/comgr`), built on LLVM | comgr: University of Illinois/NCSA style; LLVM: Apache-2.0 with LLVM exceptions |
+| `hipblas`, `rocblas` and its kernel library, `hipblaslt` | [ROCm](https://github.com/ROCm) | MIT |
+
+It also carries the Voice Isolator's two models (Apache-2.0, with the repository's `LICENSE` and `NOTICE`) and
+the DTLN and DeepFilterNet3 files listed above. The HIP runtime itself (`amdhip64`) is not in the package: it
+comes with the AMD graphics driver.
+
 Nothing of AMD Noise Suppression is used: it was only looked at
 (`research/amd-noise-suppression.md`).

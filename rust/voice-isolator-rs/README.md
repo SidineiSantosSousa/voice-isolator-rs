@@ -20,7 +20,8 @@ No GPU SDK is needed to build. On Windows without Visual Studio, use the GNU too
 `../installer/build-msi.ps1` builds `VoiceIsolator-<version>-x64.msi` from a release build: the two programs, the
 models, the ROCm libraries the GPU backend loads and the licences, with nothing to download afterwards. It installs
 for the current user (`%LOCALAPPDATA%\Programs\Voice Isolator`, a Start menu shortcut, the folder on PATH). The AMD
-graphics driver and VB-CABLE are not in it. See ADR-018 in [`../DECISIONS.md`](../DECISIONS.md).
+graphics driver and VB-CABLE are not in it. A built package is attached to the repository's
+[releases](https://github.com/SidineiSantosSousa/voice-isolator-rs/releases). See ADR-018 in [`../DECISIONS.md`](../DECISIONS.md).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ..\installer\build-msi.ps1

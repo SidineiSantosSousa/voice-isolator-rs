@@ -90,6 +90,17 @@ function Stable-Guid([string]$text) {
     return (New-Object Guid (, $bytes)).ToString("B").ToUpper()
 }
 
+# The version of a file that carries one ("a.b.c.d"), else "". The installer
+# compares it with a copy already on disk: without it, a versioned key file on
+# disk beats the package's "unversioned" one and its whole component is left
+# out of an upgrade, after which the old version's removal deletes the files.
+function File-Version($file) {
+    $v = $file.VersionInfo
+    $parts = @($v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart)
+    if ([string]::IsNullOrEmpty($v.FileVersion) -and (($parts | Measure-Object -Sum).Sum -eq 0)) { return "" }
+    return ($parts -join ".")
+}
+
 $directories = New-Object System.Collections.ArrayList   # key, parent, name
 $components = New-Object System.Collections.ArrayList    # key, guid, directory, keypath file
 $files = New-Object System.Collections.ArrayList         # key, component, name, size, path, stored
@@ -103,7 +114,7 @@ function Add-Directory([string]$path, [string]$key) {
         foreach ($f in $entries) {
             $fileKey = "f" + ($files.Count + 1)
             if (-not $first) { $first = $fileKey }
-            [void]$files.Add(@{ Key = $fileKey; Component = $component; Name = (Short-Name $f.Name "F"); Size = $f.Length;
+            [void]$files.Add(@{ Key = $fileKey; Component = $component; Name = (Short-Name $f.Name "F"); Size = $f.Length; Version = (File-Version $f);
                     Path = $f.FullName; Stored = ($stored -contains $f.Extension.ToLower()) })
         }
         [void]$components.Add(@{ Key = $component; Guid = (Stable-Guid $key); Directory = $key; KeyPath = $first })
@@ -198,6 +209,8 @@ $properties = [ordered]@{
     ProductLanguage        = "1033"
     UpgradeCode            = $upgradeCode
     ARPNOMODIFY            = "1"
+    # every file is written again at an installation or a repair, whatever is on disk (a: all)
+    REINSTALLMODE          = "amus"
     ARPCOMMENTS            = "Real-time voice isolation and noise suppression"
     SecureCustomProperties = "OLDPRODUCTS"
 }
@@ -230,7 +243,12 @@ Sql 'INSERT INTO `Shortcut` (`Shortcut`, `Directory_`, `Name`, `Component_`, `Ta
 Sql 'INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES (?, ?, ?, ?)' @("E_Path", "=-PATH", "[~];[INSTALLDIR]", "C_Shell")
 
 foreach ($f in $ordered) {
-    Sql 'INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES (?, ?, ?, ?, ?)' @($f.Key, $f.Component, $f.Name, [int]$f.Size, [int]$f.Sequence)
+    if ($f.Version -ne "") {
+        Sql 'INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Version`, `Language`, `Sequence`) VALUES (?, ?, ?, ?, ?, ?, ?)' @($f.Key, $f.Component, $f.Name, [int]$f.Size, $f.Version, "0", [int]$f.Sequence)
+    }
+    else {
+        Sql 'INSERT INTO `File` (`File`, `Component_`, `FileName`, `FileSize`, `Sequence`) VALUES (?, ?, ?, ?, ?)' @($f.Key, $f.Component, $f.Name, [int]$f.Size, [int]$f.Sequence)
+    }
 }
 Sql 'INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (?, ?, ?)' @(1, $compressedCount, "#app.cab")
 Sql 'INSERT INTO `Media` (`DiskId`, `LastSequence`, `Cabinet`) VALUES (?, ?, ?)' @(2, $ordered.Count, "#models.cab")
