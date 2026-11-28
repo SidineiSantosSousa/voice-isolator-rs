@@ -89,6 +89,12 @@ enum Phase {
     /// A session is wanted and what is named here is not there yet: it is
     /// looked for again every few seconds.
     Waiting(String),
+    /// The session fell and is being brought back: another try is set for
+    /// `at`.
+    Retrying {
+        error: String,
+        at: Instant,
+    },
 }
 
 struct Gui {
@@ -151,6 +157,17 @@ struct Gui {
     /// has it, and when that was last read.
     starts_with_windows: bool,
     startup_read: Option<Instant>,
+    /// The start asked for by hand has not run yet: if it fails it is
+    /// shown, not tried again.
+    by_hand: bool,
+    /// Failures in a row since a session last ran well.
+    failures: usize,
+    /// Since when the session has been running.
+    running_since: Option<Instant>,
+    /// The session fell, was said to, and is not back yet.
+    down: bool,
+    /// The lagging processor was told about.
+    overload_told: bool,
 }
 
 fn system_is_portuguese() -> bool {
@@ -234,6 +251,11 @@ impl Gui {
             last_input: String::new(),
             starts_with_windows: false,
             startup_read: None,
+            by_hand: false,
+            failures: 0,
+            running_since: None,
+            down: false,
+            overload_told: false,
             portuguese: system_is_portuguese(),
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
@@ -551,6 +573,8 @@ impl Gui {
         self.switch_to = None;
         self.want_running = false;
         self.next_attempt = None;
+        self.running_since = None;
+        self.down = false;
         self.phase = Phase::Idle;
     }
 
@@ -592,6 +616,10 @@ impl Gui {
             Phase::Idle => (TrayState::Stopped, self.tr("parado", "stopped")),
             Phase::Starting => (TrayState::Waiting, self.tr("iniciando", "starting")),
             Phase::Waiting(_) => (TrayState::Waiting, self.tr("aguardando", "waiting")),
+            Phase::Retrying { .. } => (
+                TrayState::Waiting,
+                self.tr("tentando de novo", "trying again"),
+            ),
             Phase::Failed(_) => (TrayState::Failed, self.tr("erro", "error")),
             Phase::Running(_) if self.muted => (TrayState::Muted, self.tr("mudo", "muted")),
             Phase::Running(_) if too_slow => {
@@ -651,32 +679,16 @@ impl Gui {
             .iter()
             .any(|m| matches!(m, SessionMessage::Finished(_)));
         if ended && !reported {
-            self.session = None;
-            self.status = None;
-            self.want_running = false;
-            self.phase = Phase::Failed(
-                self.tr(
-                    "a sessão terminou de forma inesperada",
-                    "the session ended unexpectedly",
-                )
-                .to_string(),
+            let error = self.tr(
+                "a sessão terminou de forma inesperada",
+                "the session ended unexpectedly",
             );
+            self.session_fell(error.to_string(), Instant::now());
         }
         for message in messages {
             match message {
                 SessionMessage::Event(LiveEvent::Started(info)) => {
-                    // "the default" was this microphone: a start the program
-                    // makes by itself will want the same one
-                    let from_a_file = self
-                        .self_check
-                        .as_ref()
-                        .is_some_and(|c| c.input_file.is_some());
-                    if self.input.is_empty() && !from_a_file && self.last_input != info.input {
-                        self.last_input = info.input.clone();
-                        self.save_settings();
-                    }
-                    self.accept_default_input = false;
-                    self.phase = Phase::Running(Box::new(info))
+                    self.session_started(info, Instant::now())
                 }
                 SessionMessage::Event(LiveEvent::Status(s)) => {
                     self.input_level = self.input_level.max(meter(s.input_peak));
@@ -686,20 +698,20 @@ impl Gui {
                         overload_start(self.overloaded_since, s.load, Instant::now());
                     self.status = Some(s);
                 }
-                SessionMessage::Finished(error) => {
-                    // joins the thread: the devices are closed and the
-                    // microphone restored before the window says "stopped"
+                // either way the thread is joined first: the devices are
+                // closed and the microphone restored before the window
+                // says so
+                SessionMessage::Finished(Some(error)) => self.session_fell(error, Instant::now()),
+                SessionMessage::Finished(None) => {
                     self.session = None;
                     self.status = None;
                     self.overloaded_since = None;
-                    if error.is_some() {
-                        self.switch_to = None;
-                    }
+                    self.running_since = None;
                     // ended to start again with another model: still wanted
                     if self.switch_to.is_none() {
                         self.want_running = false;
                     }
-                    self.phase = error.map_or(Phase::Idle, Phase::Failed);
+                    self.phase = Phase::Idle;
                 }
             }
         }
@@ -1025,6 +1037,15 @@ impl Gui {
                 format!("{} {what}…", self.tr("Aguardando", "Waiting for")),
                 YELLOW,
             ),
+            Phase::Retrying { error, at } => (
+                format!(
+                    "{}: {error}. {} {} s…",
+                    self.tr("A sessão caiu", "The session fell"),
+                    self.tr("Nova tentativa em", "Trying again in"),
+                    at.saturating_duration_since(Instant::now()).as_secs() + 1
+                ),
+                YELLOW,
+            ),
         };
         ui.label(RichText::new(text).color(color));
         let Phase::Running(info) = &self.phase else {
@@ -1179,6 +1200,7 @@ impl Gui {
                     Phase::Running(i) => format!("running on {}", i.processor),
                     Phase::Failed(e) => format!("failed: {e}"),
                     Phase::Waiting(what) => format!("waiting for {what}"),
+                    Phase::Retrying { error, .. } => format!("fell: {error}"),
                 }
             );
             // ends the session and waits: the microphone is back before the window goes
@@ -1200,7 +1222,12 @@ impl Gui {
                 self.start();
             }
         }
-        self.keep_running(Instant::now());
+        let now = Instant::now();
+        self.keep_running(now);
+        let too_slow = self
+            .status
+            .is_some_and(|s| overloaded(self.overloaded_since, now, s.verdict));
+        self.watch(now, too_slow);
         self.apply_controls();
     }
 
@@ -1215,8 +1242,11 @@ impl Gui {
                 .auto_shrink(false)
                 .show(ui, |ui| self.panel(ui));
         });
-        if self.busy() {
+        if self.session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.want_running {
+            // waiting: a countdown and nothing else to draw
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
         self.run_self_check(ctx);
     }
@@ -1257,6 +1287,19 @@ impl Gui {
         ui.small(self.tr(
             "Se o microfone, o cabo ou a GPU ainda não estiverem prontos, o programa espera por eles: não troca por outros.",
             "If the microphone, the cable or the GPU is not ready yet, the program waits for it: it does not take another.",
+        ));
+        ui.add_space(8.0);
+        ui.strong(self.tr("Recuperação", "Recovery"));
+        let label = self.tr(
+            "Reiniciar a sessão se ela cair",
+            "Start the session again if it falls",
+        );
+        ui.checkbox(&mut self.options.auto_restart, label);
+        let label = self.tr("Notificar erros", "Notify of errors");
+        ui.checkbox(&mut self.options.notify_errors, label);
+        ui.small(self.tr(
+            "As tentativas esperam 2, 5, 15 e 30 s, depois 1 min, e param no botão Cancelar. Uma notificação na queda e uma na volta.",
+            "The tries wait 2, 5, 15 and 30 s, then 1 min, and end with the Cancel button. One notification at the fall and one when it is back.",
         ));
         ui.add_space(8.0);
         ui.strong(self.tr("Bandeja", "Tray"));
@@ -1327,7 +1370,9 @@ impl Gui {
             self.settings_ui(ui);
             ui.add_space(14.0);
             let (label, enabled) = match (&self.phase, self.busy()) {
-                (Phase::Starting | Phase::Waiting(_), _) => (self.tr("Cancelar", "Cancel"), true),
+                (Phase::Starting | Phase::Waiting(_) | Phase::Retrying { .. }, _) => {
+                    (self.tr("Cancelar", "Cancel"), true)
+                }
                 (_, true) => (self.tr("Parar", "Stop"), true),
                 (_, false) => (self.tr("Iniciar", "Start"), true),
             };
@@ -1777,6 +1822,132 @@ mod tests {
         assert!(matches!(g.phase, Phase::Starting));
     }
 
+    fn info() -> LiveInfo {
+        LiveInfo {
+            input: "Microfone (USB)".into(),
+            input_rate: 48000,
+            input_channels: 1,
+            output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            output_rate: 48000,
+            output_channels: 2,
+            processor: "rocm:0 (Test)".into(),
+            algorithmic_latency_ms: 42.7,
+            microphone: Some("CABLE Output (VB-Audio Virtual Cable)".into()),
+        }
+    }
+
+    #[test]
+    fn the_waits_between_tries_grow_to_a_minute() {
+        let waits: Vec<u64> = (1..=7)
+            .map(|n| supervise::retry_delay(n).as_secs())
+            .collect();
+        assert_eq!(waits, [2, 5, 15, 30, 60, 60, 60]);
+    }
+
+    #[test]
+    fn a_session_that_falls_is_brought_back_and_said_once() {
+        let mut g = gui();
+        g.portuguese = false;
+        let t0 = Instant::now();
+        g.request_start(true);
+        g.session_started(info(), t0);
+        assert!(g.notices.is_empty());
+
+        // it falls: another try in 2 s, and one notification
+        g.session_fell("the input device stopped".into(), t0);
+        assert!(
+            matches!(&g.phase, Phase::Retrying { at, .. } if *at == t0 + Duration::from_secs(2))
+        );
+        assert!(g.busy());
+        assert_eq!(g.notices.len(), 1);
+        assert!(g.notices[0]
+            .1
+            .starts_with("The session fell: the input device stopped."));
+        // not before its time
+        g.keep_running(t0 + Duration::from_secs(1));
+        assert!(matches!(g.phase, Phase::Retrying { .. }));
+        // the tries that fail wait longer each time, and say nothing more
+        let mut at = t0 + Duration::from_secs(2);
+        for wait in [5, 15, 30, 60, 60] {
+            g.keep_running(at);
+            assert!(matches!(g.phase, Phase::Starting));
+            g.session_fell("the input device stopped".into(), at);
+            at += Duration::from_secs(wait);
+            assert!(matches!(&g.phase, Phase::Retrying { at: next, .. } if *next == at));
+        }
+        assert_eq!(g.notices.len(), 1);
+
+        // the device is back: it runs, and that is said once
+        g.keep_running(at);
+        g.session_started(info(), at);
+        assert!(matches!(g.phase, Phase::Running(_)));
+        assert_eq!(g.notices.len(), 2);
+        assert_eq!(g.notices[1].1, "The session is back.");
+        // a fall soon after goes on with the long waits
+        g.session_fell("the input device stopped".into(), at);
+        assert!(
+            matches!(&g.phase, Phase::Retrying { at: next, .. } if *next == at + Duration::from_secs(60))
+        );
+        // one after a minute of running starts them over
+        g.session_started(info(), at);
+        g.watch(at + supervise::STABLE_AFTER, false);
+        g.session_fell(
+            "the input device stopped".into(),
+            at + supervise::STABLE_AFTER,
+        );
+        assert!(matches!(&g.phase, Phase::Retrying { at: next, .. }
+            if *next == at + supervise::STABLE_AFTER + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn the_tries_can_be_cancelled_and_turned_off() {
+        let mut g = gui();
+        let now = Instant::now();
+        g.request_start(false);
+        g.session_fell("the GPU was lost".into(), now);
+        assert!(matches!(g.phase, Phase::Retrying { .. }));
+        // the button, or the tray's menu
+        g.toggle();
+        assert!(matches!(g.phase, Phase::Idle) && !g.busy());
+        g.keep_running(now + Duration::from_secs(120));
+        assert!(matches!(g.phase, Phase::Idle));
+
+        // with the option off a fall is the end, and is said
+        let mut g = gui();
+        g.options.auto_restart = false;
+        g.request_start(false);
+        g.session_started(info(), now);
+        g.session_fell("the GPU was lost".into(), now);
+        assert!(matches!(&g.phase, Phase::Failed(e) if e == "the GPU was lost"));
+        assert!(!g.busy() && g.notices.len() == 1);
+
+        // a start by hand that never ran is shown, not repeated
+        let mut g = gui();
+        g.request_start(true);
+        g.session_fell("the model could not be loaded".into(), now);
+        assert!(matches!(g.phase, Phase::Failed(_)) && !g.busy());
+
+        // and without notifications nothing is queued, the rest the same
+        let mut g = gui();
+        g.options.notify_errors = false;
+        g.request_start(false);
+        g.session_fell("the input device stopped".into(), now);
+        assert!(matches!(g.phase, Phase::Retrying { .. }) && g.notices.is_empty());
+    }
+
+    #[test]
+    fn a_lagging_processor_is_told_once_each_time() {
+        let mut g = gui();
+        let now = Instant::now();
+        g.watch(now, false);
+        g.watch(now, true);
+        g.watch(now, true);
+        assert_eq!(g.notices.len(), 1);
+        g.watch(now, false);
+        g.watch(now, true);
+        assert_eq!(g.notices.len(), 2);
+    }
+
     #[test]
     fn starting_with_windows_is_an_option_and_a_registry_value() {
         let mut g = gui();
@@ -1800,6 +1971,11 @@ mod tests {
             g.phase = Phase::Starting;
             assert!(frame(&mut g) > 0);
             g.phase = Phase::Waiting("Microfone (sem fio)".into());
+            assert!(frame(&mut g) > 0);
+            g.phase = Phase::Retrying {
+                error: "the input device stopped".into(),
+                at: Instant::now() + Duration::from_secs(5),
+            };
             assert!(frame(&mut g) > 0);
             g.phase = Phase::Failed("the input device stopped".into());
             assert!(frame(&mut g) > 0);

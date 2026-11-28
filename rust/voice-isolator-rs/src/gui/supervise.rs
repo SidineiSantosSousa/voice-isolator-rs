@@ -16,6 +16,22 @@ use super::{Gui, Phase};
 /// How often what is missing is looked for again.
 pub const DEVICE_CHECK: Duration = Duration::from_secs(3);
 
+/// A session that ran this long was a working one: the next fall starts
+/// the waits over.
+pub const STABLE_AFTER: Duration = Duration::from_secs(60);
+
+/// How long to wait before trying again after `failures` failures in a
+/// row: 2 s, 5 s, 15 s, 30 s, then every minute.
+pub fn retry_delay(failures: usize) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 2,
+        2 => 5,
+        3 => 15,
+        4 => 30,
+        _ => 60,
+    })
+}
+
 impl Gui {
     /// Asks for a session. `by_hand` is the Start button or the tray's
     /// menu: a person choosing to start takes the default microphone as it
@@ -24,6 +40,8 @@ impl Gui {
     pub(super) fn request_start(&mut self, by_hand: bool) {
         self.want_running = true;
         self.accept_default_input = by_hand;
+        self.by_hand = by_hand;
+        self.failures = 0;
         self.try_start(Instant::now());
     }
 
@@ -32,6 +50,8 @@ impl Gui {
         self.want_running = false;
         self.next_attempt = None;
         self.switch_to = None;
+        // asked to stop: whatever fell is no longer being brought back
+        self.down = false;
         match &self.session {
             Some(session) => session.stop(),
             None => self.phase = Phase::Idle,
@@ -136,5 +156,101 @@ impl Gui {
             return Some(self.output.clone());
         }
         None
+    }
+}
+
+impl Gui {
+    /// Queues a notification, when they are wanted.
+    pub(super) fn notify(&mut self, text: String) {
+        // nobody takes them where there is no tray: a few are kept at most
+        if self.options.notify_errors && self.notices.len() < 8 {
+            self.notices.push(("Voice Isolator".to_string(), text));
+        }
+    }
+
+    /// The session is running.
+    pub(super) fn session_started(&mut self, info: live::LiveInfo, now: Instant) {
+        // "the default" was this microphone: a start the program makes by
+        // itself will want the same one
+        let from_a_file = self
+            .self_check
+            .as_ref()
+            .is_some_and(|c| c.input_file.is_some());
+        if self.input.is_empty() && !from_a_file && self.last_input != info.input {
+            self.last_input = info.input.clone();
+            self.save_settings();
+        }
+        self.accept_default_input = false;
+        self.by_hand = false;
+        self.running_since = Some(now);
+        if std::mem::take(&mut self.down) {
+            self.notify(
+                self.tr("A sessão voltou.", "The session is back.")
+                    .to_string(),
+            );
+        }
+        self.phase = Phase::Running(Box::new(info));
+    }
+
+    /// The session ended with an error, or its thread died. When it is to
+    /// be brought back, another try is set for after `retry_delay`; the
+    /// notification is given at the fall, not at each try.
+    pub(super) fn session_fell(&mut self, error: String, now: Instant) {
+        self.session = None;
+        self.status = None;
+        self.overloaded_since = None;
+        self.switch_to = None;
+        self.running_since = None;
+        // a start by hand that never ran is shown, not repeated: the person
+        // is at the window, and the error may be of the choices themselves
+        let never_ran = self.by_hand;
+        let again = self.want_running
+            && self.options.auto_restart
+            && !never_ran
+            && self.self_check.is_none();
+        if again {
+            self.failures += 1;
+            let at = now + retry_delay(self.failures);
+            self.next_attempt = Some(at);
+            if !std::mem::replace(&mut self.down, true) {
+                self.notify(format!(
+                    "{}: {error}. {}",
+                    self.tr("A sessão caiu", "The session fell"),
+                    self.tr("Tentando de novo.", "Trying again.")
+                ));
+            }
+            self.phase = Phase::Retrying { error, at };
+        } else {
+            self.want_running = false;
+            self.next_attempt = None;
+            self.by_hand = false;
+            self.notify(format!(
+                "{}: {error}",
+                self.tr("A sessão parou", "The session stopped")
+            ));
+            self.phase = Phase::Failed(error);
+        }
+    }
+
+    /// What follows from the time passing: a session that has run long
+    /// enough clears the count of failures, and a processor that does not
+    /// keep up is told once for each time it starts to lag.
+    pub(super) fn watch(&mut self, now: Instant, too_slow: bool) {
+        let stable = self
+            .running_since
+            .is_some_and(|since| now.duration_since(since) >= STABLE_AFTER);
+        if stable {
+            self.failures = 0;
+        }
+        if too_slow && !self.overload_told {
+            self.notify(
+                self.tr(
+                    "O processador não acompanha o tempo real: a voz sai cortada.",
+                    "The processor does not keep up with real time: the voice comes out broken.",
+                )
+                .to_string(),
+            );
+        }
+        self.overload_told = too_slow;
     }
 }

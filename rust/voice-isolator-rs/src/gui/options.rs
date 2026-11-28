@@ -23,6 +23,12 @@ pub struct Options {
     pub start_minimized: bool,
     /// Start the session, with the saved choices, as the program opens.
     pub auto_start: bool,
+    /// Start a session again when it falls (a device unplugged, the
+    /// computer back from sleep, the GPU lost).
+    pub auto_restart: bool,
+    /// A Windows notification when the session falls, cannot start, comes
+    /// back, or the processor does not keep up.
+    pub notify_errors: bool,
 }
 
 impl Default for Options {
@@ -34,6 +40,8 @@ impl Default for Options {
             start_with_windows: false,
             start_minimized: true,
             auto_start: false,
+            auto_restart: true,
+            notify_errors: true,
         }
     }
 }
@@ -53,6 +61,8 @@ impl Options {
             "start_with_windows" => self.start_with_windows = flag(value),
             "start_minimized" => self.start_minimized = flag(value),
             "auto_start" => self.auto_start = flag(value),
+            "auto_restart" => self.auto_restart = flag(value),
+            "notify_errors" => self.notify_errors = flag(value),
             _ => return false,
         }
         true
@@ -62,13 +72,16 @@ impl Options {
     pub fn lines(&self) -> String {
         format!(
             "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n\
-             start_with_windows={}\nstart_minimized={}\nauto_start={}\n",
+             start_with_windows={}\nstart_minimized={}\nauto_start={}\n\
+             auto_restart={}\nnotify_errors={}\n",
             u8::from(self.close_to_tray),
             u8::from(self.minimize_to_tray),
             u8::from(self.tray_notice_shown),
             u8::from(self.start_with_windows),
             u8::from(self.start_minimized),
             u8::from(self.auto_start),
+            u8::from(self.auto_restart),
+            u8::from(self.notify_errors),
         )
     }
 }
@@ -96,6 +109,8 @@ mod tests {
             start_with_windows: true,
             start_minimized: false,
             auto_start: true,
+            auto_restart: false,
+            notify_errors: false,
         };
         assert_eq!(read_all(&changed.lines()), changed);
         assert_eq!(read_all(&Options::default().lines()), Options::default());
@@ -110,5 +125,6 @@ mod tests {
         let o = Options::default();
         assert!(o.close_to_tray && !o.minimize_to_tray && !o.tray_notice_shown);
         assert!(!o.start_with_windows && o.start_minimized && !o.auto_start);
+        assert!(o.auto_restart && o.notify_errors);
     }
 }
