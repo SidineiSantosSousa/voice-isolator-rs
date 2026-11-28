@@ -1,0 +1,92 @@
+//! The window's options: how it behaves as a program that stays running,
+//! apart from what a session is (those choices are the main panel's).
+//!
+//! Each is one `key=value` line of `gui-settings.txt`. A file written by an
+//! older version has none of them and loads with the defaults; a key this
+//! version does not know is skipped by the reader.
+
+/// What the window's close button does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Options {
+    /// The close button hides the window and the program stays in the tray
+    /// (the default); otherwise it quits.
+    pub close_to_tray: bool,
+    /// Minimizing hides the window too, instead of leaving a taskbar button.
+    pub minimize_to_tray: bool,
+    /// The notice "still running in the tray" was shown once already.
+    pub tray_notice_shown: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            close_to_tray: true,
+            minimize_to_tray: false,
+            tray_notice_shown: false,
+        }
+    }
+}
+
+fn flag(value: &str) -> bool {
+    value == "1"
+}
+
+impl Options {
+    /// Takes one line of the settings file; false when the key is not an
+    /// option's.
+    pub fn read(&mut self, key: &str, value: &str) -> bool {
+        match key {
+            "close_to_tray" => self.close_to_tray = flag(value),
+            "minimize_to_tray" => self.minimize_to_tray = flag(value),
+            "tray_notice_shown" => self.tray_notice_shown = flag(value),
+            _ => return false,
+        }
+        true
+    }
+
+    /// The options as lines of the settings file.
+    pub fn lines(&self) -> String {
+        format!(
+            "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n",
+            u8::from(self.close_to_tray),
+            u8::from(self.minimize_to_tray),
+            u8::from(self.tray_notice_shown),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_all(text: &str) -> Options {
+        let mut o = Options::default();
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                o.read(key, value);
+            }
+        }
+        o
+    }
+
+    #[test]
+    fn options_come_back_as_they_were_written() {
+        let changed = Options {
+            close_to_tray: false,
+            minimize_to_tray: true,
+            tray_notice_shown: true,
+        };
+        assert_eq!(read_all(&changed.lines()), changed);
+        assert_eq!(read_all(&Options::default().lines()), Options::default());
+    }
+
+    #[test]
+    fn a_file_without_them_gives_the_defaults() {
+        // what 1.1.0 wrote, and a key from some later version
+        let old = "input=\noutput=Speakers\nprocessor=rocm:1\nas_microphone=1\nlookahead=0\n\
+                   gpu_use=balanced\nengine=dtln\nlanguage=pt\nfrom_the_future=7\n";
+        assert_eq!(read_all(old), Options::default());
+        let o = Options::default();
+        assert!(o.close_to_tray && !o.minimize_to_tray && !o.tray_notice_shown);
+    }
+}

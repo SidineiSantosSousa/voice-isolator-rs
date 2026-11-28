@@ -10,7 +10,22 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+#[path = "gui/icon.rs"]
+mod icon;
+#[cfg(windows)]
+#[path = "gui/notify.rs"]
+mod notify;
+#[path = "gui/options.rs"]
+mod options;
+#[cfg(windows)]
+#[path = "gui/shell.rs"]
+mod shell;
+#[cfg(windows)]
+#[path = "gui/win.rs"]
+mod win;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
@@ -22,10 +37,44 @@ use voice_isolator::live::{
 use voice_isolator::registry;
 use voice_isolator::session::{LiveSession, SessionMessage, SessionSettings};
 
+use icon::TrayState;
+use options::Options;
+
 const GREEN: Color32 = Color32::from_rgb(70, 190, 110);
 const YELLOW: Color32 = Color32::from_rgb(230, 180, 60);
 const RED: Color32 = Color32::from_rgb(225, 80, 70);
 const LOOKAHEADS: [usize; 3] = [0, 2, 4];
+
+/// Asks the window to draw again; it does nothing while the window is hidden.
+type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// The window's two pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Main,
+    Options,
+}
+
+/// What the tray shows: its icon, its tooltip and the marks of its menu.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+struct TrayView {
+    state: TrayState,
+    tooltip: String,
+    portuguese: bool,
+    /// A session is there (starting or running): the menu offers to end it.
+    busy: bool,
+    muted: bool,
+    engine: EngineKind,
+}
+
+fn model_name(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::VoiceIsolator => "Voice Isolator",
+        EngineKind::Dtln => "DTLN",
+        EngineKind::DeepFilterNet => "DeepFilterNet3",
+    }
+}
 
 enum Phase {
     Idle,
@@ -70,6 +119,15 @@ struct Gui {
     overloaded_since: Option<Instant>,
     /// The model to start again with, once the session being stopped ends.
     switch_to: Option<EngineKind>,
+    /// How the program behaves as one that stays running.
+    options: Options,
+    page: Page,
+    /// Send silence instead of the voice, without stopping the session.
+    muted: bool,
+    /// Asks the window to draw again when the session has news; None in tests.
+    wake: Option<Wake>,
+    /// Notifications to show, as (title, text): the tray's thread takes them.
+    notices: Vec<(String, String)>,
 }
 
 fn system_is_portuguese() -> bool {
@@ -170,6 +228,11 @@ impl Gui {
             self_check: None,
             overloaded_since: None,
             switch_to: None,
+            options: Options::default(),
+            page: Page::Main,
+            muted: false,
+            wake: None,
+            notices: vec![],
         }
     }
 
@@ -186,6 +249,12 @@ impl Gui {
         let mut gui = Gui::with(devices, error, processors());
         gui.load_settings();
         gui.self_check = SelfCheck::from_env();
+        // the self-check pictures the page of options when asked to
+        if gui.self_check.is_some()
+            && std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_PAGE").is_ok_and(|p| p == "options")
+        {
+            gui.page = Page::Options;
+        }
         gui
     }
 
@@ -198,9 +267,15 @@ impl Gui {
     }
 
     fn load_settings(&mut self) {
-        let Ok(text) = std::fs::read_to_string(settings_file()) else {
-            return;
-        };
+        if let Ok(text) = std::fs::read_to_string(settings_file()) {
+            self.read_settings(&text);
+        }
+    }
+
+    /// Takes the lines of a settings file. A key that is not known (a file
+    /// of a later version) is skipped, and one that is missing (a file of an
+    /// earlier version) leaves its default.
+    fn read_settings(&mut self, text: &str) {
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -236,13 +311,16 @@ impl Gui {
                     self.listen_volume = value.parse().map_or(1.0, |v: f32| v.clamp(0.0, 1.0))
                 }
                 "language" => self.portuguese = value == "pt",
-                _ => {}
+                _ => {
+                    self.options.read(key, value);
+                }
             }
         }
     }
 
-    fn save_settings(&self) {
-        let text = format!(
+    /// The choices and the options as the lines of the settings file.
+    fn settings_text(&self) -> String {
+        let mut text = format!(
             "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\nlisten={}\nlisten_device={}\nlisten_volume={:.2}\n",
             self.input,
             self.output,
@@ -258,6 +336,16 @@ impl Gui {
             self.listen_device,
             self.listen_volume
         );
+        text.push_str(&self.options.lines());
+        text
+    }
+
+    fn save_settings(&self) {
+        // a test never touches the file of the person at the keyboard
+        if cfg!(test) {
+            return;
+        }
+        let text = self.settings_text();
         let path = settings_file();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -307,7 +395,12 @@ impl Gui {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
+    fn start(&mut self) {
+        // a setting of the Voice Isolator alone, kept from before another
+        // model was chosen (from the tray, where no row corrects it)
+        if self.engine != EngineKind::VoiceIsolator && self.gpu_use.needs_voice_isolator() {
+            self.gpu_use = GpuUse::default();
+        }
         self.save_settings();
         let rehearsal = self
             .self_check
@@ -338,11 +431,119 @@ impl Gui {
                 ..LiveOptions::default()
             },
         };
-        let wake = ctx.clone();
+        let wake = self.wake.clone();
         self.status = None;
         self.overloaded_since = None;
         self.phase = Phase::Starting;
-        self.session = Some(LiveSession::start(settings, move || wake.request_repaint()));
+        self.session = Some(LiveSession::start(settings, move || {
+            if let Some(wake) = &wake {
+                wake()
+            }
+        }));
+    }
+
+    /// Starts a session, or asks the one there is to end.
+    fn toggle(&mut self) {
+        match &self.session {
+            Some(session) => session.stop(),
+            None => self.start(),
+        }
+    }
+
+    /// Ends the session and waits for it: when this returns the devices are
+    /// closed and the default microphone is the real one again.
+    fn end_session(&mut self) {
+        self.session = None;
+        self.status = None;
+        self.switch_to = None;
+        self.phase = Phase::Idle;
+    }
+
+    /// Another model: at once when stopped, by a restart when running.
+    fn choose_model(&mut self, kind: EngineKind) {
+        if kind == self.engine {
+            return;
+        }
+        if self.busy() {
+            self.switch_model(kind);
+        } else {
+            self.engine = kind;
+            self.save_settings();
+        }
+    }
+
+    /// A choice of the tray's menu, by the id of its item.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn tray_action(&mut self, choice: &str) {
+        match choice {
+            "toggle" => self.toggle(),
+            "mute" => self.muted = !self.muted,
+            other => {
+                if let Some(kind) = other.strip_prefix("model:").and_then(EngineKind::parse) {
+                    self.choose_model(kind);
+                }
+            }
+        }
+        self.apply_controls();
+    }
+
+    /// What the tray shows now.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn tray_view(&self) -> TrayView {
+        let too_slow = self
+            .status
+            .is_some_and(|s| overloaded(self.overloaded_since, Instant::now(), s.verdict));
+        let (state, text) = match &self.phase {
+            Phase::Idle => (TrayState::Stopped, self.tr("parado", "stopped")),
+            Phase::Starting => (TrayState::Waiting, self.tr("iniciando", "starting")),
+            Phase::Failed(_) => (TrayState::Failed, self.tr("erro", "error")),
+            Phase::Running(_) if self.muted => (TrayState::Muted, self.tr("mudo", "muted")),
+            Phase::Running(_) if too_slow => {
+                (TrayState::Overloaded, self.tr("sobrecarga", "overloaded"))
+            }
+            Phase::Running(_) => (TrayState::Running, self.tr("ligado", "on")),
+        };
+        let processor = self
+            .processors
+            .get(self.processor)
+            .map_or("CPU", |p| p.1.as_str());
+        let mut tooltip = format!(
+            "Voice Isolator: {text}\n{} · {processor}",
+            model_name(self.engine)
+        );
+        if let (Phase::Running(_), Some(s)) = (&self.phase, self.status) {
+            tooltip.push_str(&format!(
+                " · {} {:.0}%",
+                self.tr("carga", "load"),
+                100.0 * s.load
+            ));
+        }
+        TrayView {
+            state,
+            // the tray shows 127 characters at most
+            tooltip: tooltip.chars().take(127).collect(),
+            portuguese: self.portuguese,
+            busy: self.busy(),
+            muted: self.muted,
+            engine: self.engine,
+        }
+    }
+
+    /// The window was hidden: says once that the program is still there.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn went_to_tray(&mut self) {
+        if !self.options.tray_notice_shown {
+            self.options.tray_notice_shown = true;
+            self.save_settings();
+            self.notices.push((
+                "Voice Isolator".to_string(),
+                self.tr(
+                    "O Voice Isolator continua rodando na bandeja",
+                    "Voice Isolator is still running in the tray",
+                )
+                .to_string(),
+            ));
+        }
     }
 
     fn poll(&mut self) {
@@ -392,10 +593,12 @@ impl Gui {
         }
     }
 
-    /// Tells the session, running or to come, where to play the output for
-    /// listening. A self-check fed from a file never does: its audio is a
-    /// test recording, and must not come out of the headset.
-    fn apply_listening(&self) {
+    /// Tells the session, running or to come, what it reads as it goes:
+    /// where to play the output for listening, and whether to send silence.
+    /// A self-check fed from a file never listens: its audio is a test
+    /// recording, and must not come out of the headset.
+    fn apply_controls(&self) {
+        self.controls.set_muted(self.muted);
         let rehearsal = self
             .self_check
             .as_ref()
@@ -549,12 +752,7 @@ impl Gui {
                 ui.add_enabled_ui(editable, |ui| {
                     ui.horizontal(|ui| {
                         for kind in EngineKind::ALL {
-                            let label = match kind {
-                                EngineKind::VoiceIsolator => "Voice Isolator",
-                                EngineKind::Dtln => "DTLN",
-                                EngineKind::DeepFilterNet => "DeepFilterNet3",
-                            };
-                            ui.selectable_value(&mut self.engine, kind, label);
+                            ui.selectable_value(&mut self.engine, kind, model_name(kind));
                         }
                         ui.small(match self.engine {
                             EngineKind::VoiceIsolator => {
@@ -838,7 +1036,7 @@ impl Gui {
         }
         let png = check.png.clone();
         if start_now {
-            self.start(ctx);
+            self.start();
         }
         if press_now {
             self.switch_model(EngineKind::Dtln);
@@ -869,24 +1067,31 @@ impl Gui {
         }
     }
 
-    fn draw(&mut self, ctx: &egui::Context) {
+    /// Moves the session's state on: what it reported, and what was asked
+    /// to follow it. The window calls this as it draws; the tray's thread
+    /// calls it too, so that it also happens while the window is hidden.
+    fn tick(&mut self) {
         self.poll();
         // a switch of model asked for while a session ran: start it again
         if self.session.is_none() {
             if let Some(engine) = self.switch_to.take() {
                 self.engine = engine;
-                self.start(ctx);
+                self.start();
             }
         }
+        self.apply_controls();
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
+        self.tick();
         // the meters fall back between reports
         self.input_level *= 0.92;
         self.removed_level *= 0.92;
-        self.apply_listening();
         egui::CentralPanel::default().show(ctx, |ui| {
             // a window made small scrolls instead of cutting its last rows
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
-                .show(ui, |ui| self.panel(ctx, ui));
+                .show(ui, |ui| self.panel(ui));
         });
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -894,8 +1099,37 @@ impl Gui {
         self.run_self_check(ctx);
     }
 
+    /// The page of options: how the program behaves as one that stays
+    /// running. A change is saved as it is made.
+    fn options_ui(&mut self, ui: &mut egui::Ui) {
+        let before = self.options.clone();
+        ui.add_space(6.0);
+        ui.strong(self.tr("Bandeja", "Tray"));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.tr("Ao fechar a janela:", "When the window is closed:"));
+            let (tray, quit) = (
+                self.tr("Minimizar para a bandeja", "Minimize to the tray"),
+                self.tr("Sair", "Quit"),
+            );
+            ui.radio_value(&mut self.options.close_to_tray, true, tray);
+            ui.radio_value(&mut self.options.close_to_tray, false, quit);
+        });
+        let label = self.tr(
+            "Minimizar para a bandeja ao minimizar",
+            "Minimize to the tray when minimized",
+        );
+        ui.checkbox(&mut self.options.minimize_to_tray, label);
+        ui.small(self.tr(
+            "Na bandeja a sessão continua, e o microfone do Windows também. \"Sair\", no menu do ícone, encerra tudo.",
+            "In the tray the session goes on, and so does the Windows microphone. \"Quit\", in the icon's menu, ends it all.",
+        ));
+        if self.options != before {
+            self.save_settings();
+        }
+    }
+
     /// Everything the window shows, top to bottom.
-    fn panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn panel(&mut self, ui: &mut egui::Ui) {
         {
             ui.horizontal(|ui| {
                 ui.heading("Voice Isolator");
@@ -922,7 +1156,16 @@ impl Gui {
                 "Isola a sua voz do ruído ao redor, em tempo real.",
                 "Isolates your voice from the noise around it, in real time.",
             ));
-            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let (main, options) = (self.tr("Principal", "Main"), self.tr("Opções", "Options"));
+                ui.selectable_value(&mut self.page, Page::Main, main);
+                ui.selectable_value(&mut self.page, Page::Options, options);
+            });
+            ui.separator();
+            if self.page == Page::Options {
+                self.options_ui(ui);
+                return;
+            }
             if let Some(e) = &self.devices_error {
                 ui.colored_label(RED, e);
             }
@@ -942,10 +1185,7 @@ impl Gui {
                 })
                 .inner;
             if clicked {
-                match &self.session {
-                    Some(s) => s.stop(),
-                    None => self.start(ctx),
-                }
+                self.toggle();
             }
             ui.add_space(12.0);
             ui.separator();
@@ -1068,27 +1308,121 @@ fn write_png(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::R
     std::fs::write(path, out)
 }
 
-impl eframe::App for Gui {
+fn lock(core: &Mutex<Gui>) -> MutexGuard<'_, Gui> {
+    core.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The window: a view of the state it shares with the tray's thread, which
+/// keeps that state moving while the window is hidden.
+struct App {
+    core: Arc<Mutex<Gui>>,
+    #[cfg(windows)]
+    shell: Option<shell::Shell>,
+    /// Started for the tray (`--minimized`): hide once the window is out.
+    start_hidden: bool,
+    frames: u64,
+}
+
+impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.draw(ctx);
+        let mut gui = lock(&self.core);
+        gui.draw(ctx);
+        self.frames += 1;
+        #[cfg(windows)]
+        if let Some(shell) = self.shell.as_ref().filter(|s| s.alive()) {
+            let closing = ctx.input(|i| i.viewport().close_requested());
+            if closing && gui.options.close_to_tray {
+                // to the tray: the session and the microphone stay as they are
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                gui.went_to_tray();
+                shell.hide_window();
+            } else if self.start_hidden && self.frames >= 2 {
+                // the first frame is what makes the window appear at all
+                self.start_hidden = false;
+                shell.hide_window();
+            }
+        }
+        // until the icon is in the tray, a few frames at most
+        if self.start_hidden && self.frames < 600 {
+            ctx.request_repaint();
+        }
+    }
+}
+
+impl Drop for App {
+    /// The window closed for good: the session ends, the default microphone
+    /// is the real one again, and the icon leaves the tray.
+    fn drop(&mut self) {
+        lock(&self.core).end_session();
+        #[cfg(windows)]
+        if let Some(shell) = &mut self.shell {
+            shell.stop();
+        }
+    }
+}
+
+/// The handle Windows knows the window by.
+#[cfg(windows)]
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+        _ => None,
     }
 }
 
 fn main() -> eframe::Result {
+    // the self-check is a window on its own: no tray, nothing kept running
+    let self_check = std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_some();
+    let start_hidden = cfg!(windows) && !self_check && std::env::args().any(|a| a == "--minimized");
+    let picture = egui::IconData {
+        rgba: icon::rgba(TrayState::Running, 64),
+        width: 64,
+        height: 64,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolator")
+            .with_icon(Arc::new(picture))
             .with_inner_size([540.0, 540.0])
             .with_min_inner_size([460.0, 400.0])
             // the self-check must not take the focus from whatever is in front
-            .with_active(std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_none()),
+            .with_active(!self_check),
         ..Default::default()
     };
     // dropping the app at exit stops the session and waits for it
     eframe::run_native(
         "Voice Isolator",
         options,
-        Box::new(|_cc| Ok(Box::new(Gui::new()))),
+        Box::new(move |cc| {
+            let core = Arc::new(Mutex::new(Gui::new()));
+            let visible = Arc::new(AtomicBool::new(true));
+            {
+                let (ctx, visible) = (cc.egui_ctx.clone(), visible.clone());
+                lock(&core).wake = Some(Arc::new(move || {
+                    if visible.load(Ordering::Relaxed) {
+                        ctx.request_repaint();
+                    }
+                }));
+            }
+            #[cfg(windows)]
+            let shell = match window_handle(cc) {
+                Some(window) if !self_check => Some(shell::Shell::start(
+                    core.clone(),
+                    window,
+                    cc.egui_ctx.clone(),
+                    visible,
+                )),
+                _ => None,
+            };
+            Ok(Box::new(App {
+                core,
+                #[cfg(windows)]
+                shell,
+                start_hidden,
+                frames: 0,
+            }))
+        }),
     )
 }
 
@@ -1212,7 +1546,100 @@ mod tests {
                 });
                 assert!(frame(&mut g) > 0);
             }
+            // and the page of options
+            g.page = Page::Options;
+            assert!(frame(&mut g) > 0);
+            g.page = Page::Main;
         }
+    }
+
+    #[test]
+    fn settings_come_back_as_they_were_saved() {
+        let mut a = gui();
+        a.engine = EngineKind::DeepFilterNet;
+        a.gpu_use = GpuUse::Economy;
+        a.portuguese = false;
+        a.listen = true;
+        a.listen_device = "Fone (sem fio)".into();
+        a.listen_volume = 0.35;
+        a.options.close_to_tray = false;
+        a.options.minimize_to_tray = true;
+        let mut b = gui();
+        b.read_settings(&a.settings_text());
+
+        assert_eq!(
+            (b.engine, b.gpu_use, b.portuguese),
+            (EngineKind::DeepFilterNet, GpuUse::Economy, false)
+        );
+        // a listening device that is away now is still the choice
+        assert!(b.listen && b.listen_device == "Fone (sem fio)" && b.listen_volume == 0.35);
+        assert_eq!(b.options, a.options);
+        assert_eq!(b.settings_text(), a.settings_text());
+    }
+
+    #[test]
+    fn a_settings_file_of_1_1_0_loads_with_the_new_defaults() {
+        let mut g = gui();
+        g.read_settings(
+            "input=\noutput=Alto-falantes (USB)\nprocessor=rocm:0\nas_microphone=1\nlookahead=0\n\
+             gpu_use=balanced\nengine=dtln\nlanguage=pt\n",
+        );
+        assert_eq!((g.engine, g.gpu_use), (EngineKind::Dtln, GpuUse::Balanced));
+        assert_eq!(g.options, Options::default());
+        assert!(!g.listen && g.listen_volume == 1.0 && !g.muted);
+        // and a key of a version to come is passed over
+        g.read_settings("engine=deepfilternet\nsomething_new=1\n");
+        assert_eq!(g.engine, EngineKind::DeepFilterNet);
+    }
+
+    #[test]
+    fn the_tray_shows_the_state_and_its_menu_acts_on_it() {
+        let mut g = gui();
+        g.portuguese = false;
+        let view = g.tray_view();
+        assert_eq!((view.state, view.busy), (TrayState::Stopped, false));
+        assert!(view.tooltip.starts_with("Voice Isolator: stopped\n"));
+        assert!(view.tooltip.contains("Voice Isolator · GPU 0 - Test"));
+        g.phase = Phase::Starting;
+        assert_eq!(g.tray_view().state, TrayState::Waiting);
+        g.phase = Phase::Failed("the input device stopped".into());
+        assert_eq!(g.tray_view().state, TrayState::Failed);
+        g.phase = Phase::Running(Box::new(LiveInfo {
+            input: "Microfone (USB)".into(),
+            input_rate: 48000,
+            input_channels: 1,
+            output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+            output_rate: 48000,
+            output_channels: 2,
+            processor: "rocm:0 (Test)".into(),
+            algorithmic_latency_ms: 42.7,
+            microphone: None,
+        }));
+        assert_eq!(g.tray_view().state, TrayState::Running);
+
+        // "mute" sends silence without ending anything, and shows
+        g.tray_action("mute");
+        assert!(g.muted && g.controls.muted());
+        assert_eq!(g.tray_view().state, TrayState::Muted);
+        g.tray_action("mute");
+        assert!(!g.controls.muted());
+        // a model chosen while stopped is only the choice
+        g.phase = Phase::Idle;
+        g.tray_action("model:dtln");
+        assert_eq!((g.engine, g.busy()), (EngineKind::Dtln, false));
+        g.tray_action("not an item");
+        // a long processor name does not overflow the tray's tooltip
+        g.processors[1].1 = "G".repeat(300);
+        assert_eq!(g.tray_view().tooltip.chars().count(), 127);
+    }
+
+    #[test]
+    fn the_notice_of_the_tray_is_given_once() {
+        let mut g = gui();
+        g.went_to_tray();
+        g.went_to_tray();
+        assert_eq!(g.notices.len(), 1);
+        assert!(g.options.tray_notice_shown);
     }
 
     #[test]

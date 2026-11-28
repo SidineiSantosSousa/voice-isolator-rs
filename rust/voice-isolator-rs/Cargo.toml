@@ -44,7 +44,14 @@ flate2 = "1"
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_Console", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem"] }
+# the window as a tray application (src/gui/): the tray icon and its menu,
+# and the window's handle to show it again once hidden
+tray-icon = "0.27"
+raw-window-handle = "0.6"
+# Windows notifications, and the registry values of "start with Windows"
+tauri-winrt-notification = "0.8"
+winreg = "0.56"
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_Console", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem", "Win32_System_Threading", "Win32_Security"] }
 
 [dev-dependencies]
 # runs the published DTLN graphs as the reference of tests/dtln.rs

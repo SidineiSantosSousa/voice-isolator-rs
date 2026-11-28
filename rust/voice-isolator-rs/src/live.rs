@@ -151,6 +151,8 @@ pub struct LiveControls {
     monitor: Mutex<Option<String>>,
     /// The listening volume, 0 to 1, as the bits of an `f32`.
     monitor_volume: AtomicU32,
+    /// Send silence instead of the voice.
+    muted: AtomicBool,
 }
 
 impl Default for LiveControls {
@@ -158,6 +160,7 @@ impl Default for LiveControls {
         LiveControls {
             monitor: Mutex::new(None),
             monitor_volume: AtomicU32::new(1f32.to_bits()),
+            muted: AtomicBool::new(false),
         }
     }
 }
@@ -183,6 +186,16 @@ impl LiveControls {
 
     pub fn monitor_volume(&self) -> f32 {
         f32::from_bits(self.monitor_volume.load(Ordering::Relaxed))
+    }
+
+    /// Sends silence instead of the voice, or the voice again. The session
+    /// goes on either way, and stays the Windows microphone.
+    pub fn set_muted(&self, muted: bool) {
+        self.muted.store(muted, Ordering::Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted.load(Ordering::Relaxed)
     }
 }
 
@@ -1082,9 +1095,14 @@ pub fn run(
             let t = Instant::now();
             let at_model = to_model.push(&chunk);
             let voice = session.push_mono(&at_model)?;
-            let at_device = to_device.push(&voice);
-            let spent = t.elapsed();
             removed.feed(&at_model, &voice);
+            // what is sent on: the voice, or silence while muted
+            let mut sent = voice;
+            if opts.controls.muted() {
+                sent.fill(0.0);
+            }
+            let at_device = to_device.push(&sent);
+            let spent = t.elapsed();
             // the listening device follows the controls: opened when asked
             // for, dropped when not, when another is asked for or when it
             // failed, and looked for again from time to time while away
@@ -1106,7 +1124,7 @@ pub fn run(
             }
             if let Some(m) = &mut monitor {
                 let cushion = chunk_frames as f64 * frame_ms / 1000.0 + CUSHION_SECONDS;
-                m.play(&voice, opts.controls.monitor_volume(), cushion);
+                m.play(&sent, opts.controls.monitor_volume(), cushion);
             }
             listening = wanted.map(|_| monitor.is_some());
             busy += spent;
@@ -1228,6 +1246,9 @@ mod tests {
         c.set_monitor_volume(0.25);
         c.set_monitor(None);
         assert_eq!((c.monitor(), c.monitor_volume()), (None, 0.25));
+        assert!(!c.muted());
+        c.set_muted(true);
+        assert!(c.muted());
     }
 
     #[test]
