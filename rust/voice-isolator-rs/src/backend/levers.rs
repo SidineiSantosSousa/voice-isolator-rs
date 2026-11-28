@@ -1,4 +1,4 @@
-//! Switches for the optimisations of the GPU backend, so that one binary
+//! Switches for the optimisations of the backends, so that one binary
 //! can run a control and a candidate back to back
 //! (`rust/optimisation/PLAN.md` has what each was measured to be worth).
 //!
@@ -40,9 +40,25 @@ pub struct Levers {
     /// The small products of a stream's block through a kernel of ours that
     /// splits the sum over the inputs between threads (`linear_split`).
     pub split_linear: bool,
+    /// CPU: a product of few rows against a wide weight is split over the
+    /// weight's columns, so no task packs the whole weight again.
+    pub cpu_split_columns: bool,
+    /// CPU: one worker thread per physical core instead of per hardware thread.
+    pub cpu_physical_threads: bool,
+    /// CPU: the Mamba scan computes the decays of a channel's states
+    /// together, with an exponential the compiler can vectorise.
+    pub cpu_fast_exp: bool,
+    /// CPU: the Mamba scan is cut by runs of channels as well as by rows.
+    pub cpu_scan_channels: bool,
+    /// CPU: simple element-wise loops hand out pieces of tens of thousands
+    /// of values instead of one row each.
+    pub cpu_coarse_tasks: bool,
+    /// CPU: matrix products through the `gemm` crate instead of
+    /// `matrixmultiply` cut into tasks here.
+    pub cpu_gemm_crate: bool,
 }
 
-const NAMES: [&str; 11] = [
+const NAMES: [&str; 17] = [
     "copy_kernel",
     "small_linear",
     "weight_layout",
@@ -54,6 +70,12 @@ const NAMES: [&str; 11] = [
     "kernel_cache",
     "overlap_startup",
     "split_linear",
+    "cpu_split_columns",
+    "cpu_physical_threads",
+    "cpu_fast_exp",
+    "cpu_scan_channels",
+    "cpu_coarse_tasks",
+    "cpu_gemm_crate",
 ];
 
 impl Levers {
@@ -69,6 +91,12 @@ impl Levers {
         kernel_cache: true,
         overlap_startup: true,
         split_linear: false,
+        cpu_split_columns: true,
+        cpu_physical_threads: false,
+        cpu_fast_exp: true,
+        cpu_scan_channels: true,
+        cpu_coarse_tasks: true,
+        cpu_gemm_crate: true,
     };
 
     fn set(&mut self, name: &str, on: bool) -> bool {
@@ -84,6 +112,12 @@ impl Levers {
             "kernel_cache" => self.kernel_cache = on,
             "overlap_startup" => self.overlap_startup = on,
             "split_linear" => self.split_linear = on,
+            "cpu_split_columns" => self.cpu_split_columns = on,
+            "cpu_physical_threads" => self.cpu_physical_threads = on,
+            "cpu_fast_exp" => self.cpu_fast_exp = on,
+            "cpu_scan_channels" => self.cpu_scan_channels = on,
+            "cpu_coarse_tasks" => self.cpu_coarse_tasks = on,
+            "cpu_gemm_crate" => self.cpu_gemm_crate = on,
             "all" => NAMES.iter().for_each(|n| {
                 self.set(n, on);
             }),
@@ -124,6 +158,12 @@ impl Levers {
             self.kernel_cache,
             self.overlap_startup,
             self.split_linear,
+            self.cpu_split_columns,
+            self.cpu_physical_threads,
+            self.cpu_fast_exp,
+            self.cpu_scan_channels,
+            self.cpu_coarse_tasks,
+            self.cpu_gemm_crate,
         ];
         NAMES
             .iter()
@@ -150,7 +190,7 @@ mod tests {
         assert!(l.small_linear && !l.copy_kernel);
         let all = Levers::parse("+all,-weight_layout");
         assert!(all.copy_kernel && all.small_linear && !all.weight_layout);
-        assert_eq!(all.describe(), "+copy_kernel,+small_linear,-weight_layout,+scan_states,+scan_states_time,+banded_kernel,+encoder_singles,+values_singles,+kernel_cache,+overlap_startup,+split_linear");
+        assert_eq!(all.describe(), "+copy_kernel,+small_linear,-weight_layout,+scan_states,+scan_states_time,+banded_kernel,+encoder_singles,+values_singles,+kernel_cache,+overlap_startup,+split_linear,+cpu_split_columns,+cpu_physical_threads,+cpu_fast_exp,+cpu_scan_channels,+cpu_coarse_tasks,+cpu_gemm_crate");
         assert!(!Levers::parse("-all").small_linear);
     }
 }

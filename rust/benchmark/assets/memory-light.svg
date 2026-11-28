@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="278" viewBox="0 0 1040 278" role="img" aria-label="Peak memory of the process, offline, 10.77 s of speech. Lower is better.">
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<text x="28.0" y="36.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#57534B" text-anchor="start">Peak memory of the process, offline, 10.77 s of speech. Lower is better.</text>
+<line x1="330.0" y1="88.0" x2="330.0" y2="212.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="330.0" y="230.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">0 GB</text>
+<line x1="470.0" y1="88.0" x2="470.0" y2="212.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="470.0" y="230.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">2 GB</text>
+<line x1="610.0" y1="88.0" x2="610.0" y2="212.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="610.0" y="230.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">4 GB</text>
+<line x1="750.0" y1="88.0" x2="750.0" y2="212.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="750.0" y="230.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">6 GB</text>
+<line x1="890.0" y1="88.0" x2="890.0" y2="212.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="890.0" y="230.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">8 GB</text>
+<text x="28.0" y="94.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#57534B" text-anchor="start">Offline model</text>
+<path d="M330.0,111.0 h495.1 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-495.1 z" fill="#9A9089"/>
+<text x="316.0" y="128.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">original, PyTorch on the CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="837.1" y="128.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">7.1 GB</text>
+<path d="M330.0,147.0 h108.0 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-108.0 z" fill="#02793D"/>
+<text x="316.0" y="164.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="450.0" y="164.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">1.6 GB</text>
+<path d="M330.0,183.0 h24.0 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-24.0 z" fill="#02793D"/>
+<text x="316.0" y="200.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, Radeon RX 7900 XT</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="366.0" y="200.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">0.4 GB</text>
+<text x="1012.0" y="260.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#69665E" text-anchor="end">Ryzen 7 7800X3D, Radeon RX 7900 XT - rust/benchmark/results.jsonl</text>
+</svg>

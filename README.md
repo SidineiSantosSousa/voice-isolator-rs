@@ -3,7 +3,17 @@
 > Rust port added under [`rust/`](rust/voice-isolator-rs/README.md): the model on the CPU or an AMD GPU through
 > ROCm/HIP, a live microphone mode with a window, two light noise-suppression engines and a Windows installer
 > script. It is not affiliated with or endorsed by Inworld. Everything outside `rust/` is Inworld's and unchanged,
-> apart from this note and five lines of `.gitignore`.
+> apart from this note, the chart under it and five lines of `.gitignore`.
+>
+> The port measured beside the original package on one machine
+> ([method and tables](rust/benchmark/README.md)); the renders of the two agree to float32 round-off:
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="rust/benchmark/assets/speed-dark.svg">
+    <img src="rust/benchmark/assets/speed-light.svg" alt="Seconds to process 10.77 s of speech: the original on the CPU, the port on the CPU and the port on a Radeon RX 7900 XT, offline and streaming" width="100%">
+  </picture>
+</p>
 
 <p align="center">
   <picture>

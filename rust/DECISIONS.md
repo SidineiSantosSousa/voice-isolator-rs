@@ -286,3 +286,27 @@ of the old version then deleted those files. The package now declares the versio
 and sets `REINSTALLMODE=amus`; `installer/test-upgrade.ps1` installs the package, a copy with another product
 code over it and the package again, and finds every file, one registered product and one PATH entry each time. The ROCm libraries are AMD's open-source ones under their own licences (`licenses\`); passing the
 package on to others is redistribution of those and of the models, under their terms.
+
+## ADR-019: The CPU backend, after the comparison with the original
+Status: accepted (2026-11-28)
+Context: measured beside the original Python package (`benchmark/README.md`), the port was twice as fast
+offline on the CPU and twice as slow streaming. The CPU backend had been written for correctness, with the
+GPU as the realtime route (ADR-003).
+Decision: five changes, each a lever measured against a control (`optimisation/PLAN.md`, "The CPU backend"),
+on by default:
+- products of few rows against a wide weight are cut over the weight's columns (`cpu_split_columns`), and
+  products of a stream's shape go through the `gemm` crate (`cpu_gemm_crate`, a new dependency, MIT);
+  products of many rows stay on `matrixmultiply`, which measured the same or better there;
+- the Mamba scan is cut by runs of channels (`cpu_scan_channels`) and computes a channel's decays through an
+  exponential the compiler vectorises (`cpu_fast_exp`): a function compiled for AVX2 and FMA, chosen at run
+  time, with the plain loop on any other processor;
+- element-wise loops hand out larger pieces (`cpu_coarse_tasks`).
+One was rejected and stays off: a worker per physical core (`cpu_physical_threads`), 33 % slower offline.
+`VOICE_ISOLATOR_PROFILE` now times the CPU backend's operations as well.
+Consequences: the stream on the CPU went from 64.0 s to 28.3 s for 10.77 s of audio (the original: 34.9 s)
+and the offline render from 22.4 s to 19.4 s (the original: 43.9 s), with renders that still agree with the
+original's to 2.1e-7. The CPU is still not a realtime route: 2.6 times real time streaming. The vector
+exponential agrees with the library's to a couple of units in the last place, so a render on a processor
+without AVX2 may differ from one with it in the last bits; both are inside the goldens' tolerance. The
+installer published as v1.0.0 was built before these changes: its GPU path is the same, its CPU path the
+slower one.

@@ -15,9 +15,41 @@ unsafe impl Sync for SendPtr {}
 
 #[derive(Clone, Copy)]
 struct SendConst(*const f32);
+/// Sets the worker threads of the CPU backend, once: one per physical core.
+/// The work is floating-point arithmetic that fills a core's vector units, so
+/// the second hardware thread of a core adds contention, not throughput
+/// (measured: 8 threads 8.1 s, 16 threads 9.5 s for the same stream on an
+/// 8-core CPU). `RAYON_NUM_THREADS` still decides when it is set.
+pub fn init_threads() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("RAYON_NUM_THREADS").is_some()
+            || !super::levers::get().cpu_physical_threads
+        {
+            return;
+        }
+        // an error means the pool already exists: it keeps its size
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(num_cpus::get_physical().max(1))
+            .build_global();
+    });
+}
+
 // SAFETY: read-only access to buffers that outlive the parallel loop.
 unsafe impl Send for SendConst {}
 unsafe impl Sync for SendConst {}
+
+/// The fewest pieces of `len` values a task of a simple element-wise loop
+/// should take: enough for about 32 thousand values. A piece of a few hundred
+/// values costs less to compute than to hand to another thread, and a
+/// stream's block is made of such pieces.
+fn grain(len: usize) -> usize {
+    if super::levers::get().cpu_coarse_tasks {
+        (32_768 / len.max(1)).max(1)
+    } else {
+        1
+    }
+}
 
 /// One single-threaded sgemm call on raw operands.
 ///
@@ -65,6 +97,14 @@ unsafe fn sgemm_raw(
 }
 
 pub fn gemm(g: Gemm, a: Mat, b: Mat, c: &mut Tensor, coff: usize, ldc: usize) {
+    let _probe = if super::profile::enabled() {
+        super::profile::scope(&format!(
+            "cpu gemm batch {} m {} n {} k {}",
+            g.batch, g.m, g.n, g.k
+        ))
+    } else {
+        super::profile::scope("")
+    };
     let (b_rows, b_cols) = if g.trans_b { (g.n, g.k) } else { (g.k, g.n) };
     let a_end = a.off + (g.batch - 1) * g.stride_a + (g.m - 1) * a.ld + g.k;
     let b_end = b.off + (g.batch - 1) * g.stride_b + (b_rows - 1) * b.ld + b_cols;
@@ -88,6 +128,44 @@ pub fn gemm(g: Gemm, a: Mat, b: Mat, c: &mut Tensor, coff: usize, ldc: usize) {
     let ap = SendConst(a.t.cpu().as_ptr());
     let bp = SendConst(b.t.cpu().as_ptr());
     let cp = SendPtr(c.cpu_mut().as_mut_ptr());
+    if g.batch > 1 && g.m <= 16 && super::levers::get().cpu_gemm_crate {
+        // a batch of products with a few rows each (a stream's attention):
+        // the `gemm` crate's kernel was faster for these too
+        let (rsb, csb) = if g.trans_b {
+            (1, b.ld as isize)
+        } else {
+            (b.ld as isize, 1)
+        };
+        (0..g.batch).into_par_iter().for_each(|bi| {
+            let (ap, bp, cp) = (ap, bp, cp);
+            // SAFETY: the asserts above bound every batch entry inside its
+            // buffer; each task writes only its own C entry.
+            unsafe {
+                gemm::gemm(
+                    g.m,
+                    g.n,
+                    g.k,
+                    cp.0.add(coff + bi * g.stride_c),
+                    1,
+                    ldc as isize,
+                    g.beta != 0.0,
+                    ap.0.add(a.off + bi * g.stride_a),
+                    1,
+                    a.ld as isize,
+                    bp.0.add(b.off + bi * g.stride_b),
+                    csb,
+                    rsb,
+                    g.beta,
+                    g.alpha,
+                    false,
+                    false,
+                    false,
+                    gemm::Parallelism::None,
+                );
+            }
+        });
+        return;
+    }
     if g.batch > 1 {
         (0..g.batch).into_par_iter().for_each(|bi| {
             let (ap, bp, cp) = (ap, bp, cp);
@@ -114,6 +192,81 @@ pub fn gemm(g: Gemm, a: Mat, b: Mat, c: &mut Tensor, coff: usize, ldc: usize) {
     }
     let threads = rayon::current_num_threads().max(1);
     let work = g.m * g.n * g.k;
+    if super::levers::get().cpu_gemm_crate && work >= 1 << 18 && (g.n > g.m || g.m <= 512) {
+        // A few rows against a wide weight (a stream's block) go to the `gemm`
+        // crate, which cuts the product between the threads itself and is
+        // faster there; with many rows (a whole chunk offline) it measured
+        // slightly slower than the row split below, which stays. The crate
+        // computes dst = alpha * dst + beta * lhs * rhs: its alpha is this beta.
+        let (rsb, csb) = if g.trans_b {
+            (1, b.ld as isize)
+        } else {
+            (b.ld as isize, 1)
+        };
+        // SAFETY: the operands were checked against their buffers above.
+        unsafe {
+            gemm::gemm(
+                g.m,
+                g.n,
+                g.k,
+                cp.0.add(coff),
+                1,
+                ldc as isize,
+                g.beta != 0.0,
+                ap.0.add(a.off),
+                1,
+                a.ld as isize,
+                bp.0.add(b.off),
+                csb,
+                rsb,
+                g.beta,
+                g.alpha,
+                false,
+                false,
+                false,
+                gemm::Parallelism::Rayon(0),
+            );
+        }
+        return;
+    }
+    // Each task hands its operands to a single-threaded product that copies
+    // ("packs") both of them first. Splitting the rows of A makes every task
+    // pack the whole of B; splitting the columns of the result makes every
+    // task pack the whole of A. The split goes along the larger of the two,
+    // so the larger matrix is packed once in all: a stream's block is a few
+    // rows of A against a wide weight, and split by rows it spent its time
+    // packing that weight again for every eight rows.
+    if super::levers::get().cpu_split_columns && work >= 1 << 18 && g.n > g.m {
+        // one piece per thread: fewer left threads idle, more (32, 64) were slower
+        let chunk = g.n.div_ceil(threads).next_multiple_of(8).max(16);
+        let starts: Vec<usize> = (0..g.n).step_by(chunk).collect();
+        starts.into_par_iter().for_each(|start| {
+            let (ap, bp, cp) = (ap, bp, cp);
+            let cols = chunk.min(g.n - start);
+            // with B used transposed its rows are the result's columns
+            let b_step = if g.trans_b { start * b.ld } else { start };
+            // SAFETY: columns [start, start + cols) of the result and the
+            // matching part of B lie inside the bounds asserted above; each
+            // task writes only its own columns of C.
+            unsafe {
+                sgemm_raw(
+                    g.trans_b,
+                    g.m,
+                    cols,
+                    g.k,
+                    g.alpha,
+                    ap.0.add(a.off),
+                    a.ld,
+                    bp.0.add(b.off + b_step),
+                    b.ld,
+                    g.beta,
+                    cp.0.add(coff + start),
+                    ldc,
+                );
+            }
+        });
+        return;
+    }
     let chunk = if work < 1 << 18 {
         g.m
     } else {
@@ -154,13 +307,17 @@ pub fn add_bias(
     group: usize,
     bias: &[f32],
 ) {
+    let _probe = super::profile::scope("cpu add_bias");
     let x = &mut x[off..off + (rows - 1) * ld + cols];
-    x.par_chunks_mut(ld).enumerate().for_each(|(r, row)| {
-        let b = &bias[(r / group) * cols..][..cols];
-        for (v, b) in row[..cols].iter_mut().zip(b) {
-            *v += *b;
-        }
-    });
+    x.par_chunks_mut(ld)
+        .enumerate()
+        .with_min_len(grain(cols))
+        .for_each(|(r, row)| {
+            let b = &bias[(r / group) * cols..][..cols];
+            for (v, b) in row[..cols].iter_mut().zip(b) {
+                *v += *b;
+            }
+        });
 }
 
 /// `w` and `b` hold one row of `cols` values per group of `group` rows.
@@ -177,11 +334,13 @@ pub fn layernorm(
     b: &[f32],
     eps: f32,
 ) {
+    let _probe = super::profile::scope("cpu layernorm");
     let x = &x[xoff..xoff + rows * cols];
     let out = &mut out[ooff..ooff + rows * cols];
     out.par_chunks_mut(cols)
         .zip(x.par_chunks(cols))
         .enumerate()
+        .with_min_len(grain(cols))
         .for_each(|(r, (o, xr))| {
             let w = &w[(r / group) * cols..][..cols];
             let b = &b[(r / group) * cols..][..cols];
@@ -201,6 +360,7 @@ pub fn gelu_scalar(x: f32) -> f32 {
 }
 
 pub fn gelu(x: &mut [f32]) {
+    let _probe = super::profile::scope("cpu gelu");
     x.par_chunks_mut(4096).for_each(|c| {
         for v in c {
             *v = gelu_scalar(*v);
@@ -209,8 +369,10 @@ pub fn gelu(x: &mut [f32]) {
 }
 
 pub fn add(x: &mut [f32], y: &[f32]) {
+    let _probe = super::profile::scope("cpu add");
     x.par_chunks_mut(4096)
         .zip(y.par_chunks(4096))
+        .with_min_len(grain(4096))
         .for_each(|(a, b)| {
             for (u, v) in a.iter_mut().zip(b) {
                 *u += *v;
@@ -219,24 +381,33 @@ pub fn add(x: &mut [f32], y: &[f32]) {
 }
 
 pub fn film(x: &mut [f32], rows: usize, cols: usize, scale: &[f32], shift: &[f32]) {
-    x[..rows * cols].par_chunks_mut(cols).for_each(|row| {
-        for i in 0..cols {
-            row[i] = row[i] * (1.0 + scale[i]) + shift[i];
-        }
-    });
+    let _probe = super::profile::scope("cpu film");
+    x[..rows * cols]
+        .par_chunks_mut(cols)
+        .with_min_len(grain(cols))
+        .for_each(|row| {
+            for i in 0..cols {
+                row[i] = row[i] * (1.0 + scale[i]) + shift[i];
+            }
+        });
 }
 
 pub fn transpose12(src: &[f32], dst: &mut [f32], _a: usize, b: usize, c: usize, w: usize) {
-    dst.par_chunks_mut(b * w).enumerate().for_each(|(ac, out)| {
-        let (ai, ci) = (ac / c, ac % c);
-        for bi in 0..b {
-            let s = ((ai * b + bi) * c + ci) * w;
-            out[bi * w..(bi + 1) * w].copy_from_slice(&src[s..s + w]);
-        }
-    });
+    let _probe = super::profile::scope("cpu transpose12");
+    dst.par_chunks_mut(b * w)
+        .enumerate()
+        .with_min_len(grain(b * w))
+        .for_each(|(ac, out)| {
+            let (ai, ci) = (ac / c, ac % c);
+            for bi in 0..b {
+                let s = ((ai * b + bi) * c + ci) * w;
+                out[bi * w..(bi + 1) * w].copy_from_slice(&src[s..s + w]);
+            }
+        });
 }
 
 pub fn flip_time(src: &[f32], dst: &mut [f32], rows: usize, t: usize, w: usize) {
+    let _probe = super::profile::scope("cpu flip_time");
     let _ = rows;
     dst.par_chunks_mut(t * w)
         .zip(src.par_chunks(t * w))
@@ -259,6 +430,7 @@ pub fn split_qkv(
     cos: &[f32],
     sin: &[f32],
 ) {
+    let _probe = super::profile::scope("cpu split_qkv");
     let (h, d, t) = (s.heads, s.head_dim, s.frames);
     let width = h * d;
     let half = d / 2;
@@ -313,9 +485,11 @@ pub fn allowed(mask: Mask, i: usize, j: usize) -> bool {
 }
 
 pub fn masked_softmax(s: &mut [f32], batch: usize, tq: usize, tk: usize, mask: Mask) {
+    let _probe = super::profile::scope("cpu masked_softmax");
     s[..batch * tq * tk]
         .par_chunks_mut(tk)
         .enumerate()
+        .with_min_len(grain(tk))
         .for_each(|(row, x)| {
             let i = row % tq;
             let mut max = f32::NEG_INFINITY;
@@ -351,6 +525,7 @@ pub fn exclusive(
     capacity: usize,
     slot0: usize,
 ) {
+    let _probe = super::profile::scope("cpu exclusive");
     o[..bh * t * d]
         .par_chunks_mut(d)
         .enumerate()
@@ -374,6 +549,38 @@ pub fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
+/// `silu` over a slice through `exp_approx`, in a form the compiler
+/// vectorises.
+#[inline(always)]
+fn silu_slice(x: &mut [f32]) {
+    for v in x {
+        *v /= 1.0 + exp_approx(-*v);
+    }
+}
+
+/// `silu_slice` compiled for AVX2 and FMA.
+///
+/// SAFETY (caller): the processor has AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_slice_avx2(x: &mut [f32]) {
+    silu_slice(x)
+}
+
+/// `silu` of every value of `x`, vectorised when `vector`.
+fn silu_in_place(x: &mut [f32], vector: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if vector {
+        // SAFETY: `vector` comes from `vector_scan`, which found AVX2 and FMA.
+        unsafe { silu_slice_avx2(x) };
+        return;
+    }
+    let _ = vector;
+    for v in x {
+        *v = silu(*v);
+    }
+}
+
 pub fn conv_silu(
     xz: &[f32],
     m: MambaDims,
@@ -383,8 +590,10 @@ pub fn conv_silu(
     out: &mut [f32],
     new_tail: &mut [f32],
 ) {
+    let _probe = super::profile::scope("cpu conv_silu");
     let (t, inner, k) = (m.frames, m.inner, m.kernel);
     let need = k - 1;
+    let vector = vector_scan();
     if need == 0 {
         // kernel 1: no history and no tail; out = silu(b + w * u)
         out.par_chunks_mut(t * inner)
@@ -392,9 +601,10 @@ pub fn conv_silu(
             .for_each(|(r, o)| {
                 for ti in 0..t {
                     for c in 0..inner {
-                        o[ti * inner + c] = silu(b[c] + w[c] * xz[(r * t + ti) * 2 * inner + c]);
+                        o[ti * inner + c] = b[c] + w[c] * xz[(r * t + ti) * 2 * inner + c];
                     }
                 }
+                silu_in_place(o, vector);
             });
         return;
     }
@@ -418,12 +628,13 @@ pub fn conv_silu(
                     for j in 0..k {
                         acc += w[c * k + j] * hist(c, ti as isize + j as isize - need as isize);
                     }
-                    o[ti * inner + c] = silu(acc);
+                    o[ti * inner + c] = acc;
                 }
                 for j in 0..need {
                     nt[c * need + j] = hist(c, t as isize - need as isize + j as isize);
                 }
             }
+            silu_in_place(o, vector);
         });
 }
 
@@ -436,11 +647,132 @@ pub fn softplus(x: f32) -> f32 {
 }
 
 pub fn softplus_bias(x: &mut [f32], rows: usize, cols: usize, bias: &[f32]) {
+    let _probe = super::profile::scope("cpu softplus_bias");
     x[..rows * cols].par_chunks_mut(cols).for_each(|row| {
         for (v, b) in row.iter_mut().zip(bias) {
             *v = softplus(*v + *b);
         }
     });
+}
+
+/// e^x in a form the compiler turns into vector instructions: the classic
+/// reduction x = n ln 2 + r with a degree-five polynomial in r (the Cephes
+/// single-precision coefficients). It agrees with the library's `exp` to a
+/// couple of units in the last place; arguments are clamped to the range
+/// where the result is a normal float.
+#[inline(always)]
+fn exp_approx(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_359_4;
+    const LN2_LO: f32 = -2.121_944_4e-4;
+    let x = x.clamp(-87.0, 88.0);
+    let n = (x * LOG2E + 0.5).floor();
+    let r = x - n * LN2_HI - n * LN2_LO;
+    let p = ((((1.987_569_1e-4 * r + 1.398_2e-3) * r + 8.333_452e-3) * r + 4.166_579_6e-2) * r
+        + 1.666_666_5e-1)
+        * r
+        + 0.5;
+    let e = p * r * r + r + 1.0;
+    e * f32::from_bits(((n as i32 + 127) << 23) as u32)
+}
+
+/// The read-only operands of a scan.
+#[derive(Clone, Copy)]
+struct ScanIn<'a> {
+    u: &'a [f32],
+    delta: &'a [f32],
+    a: &'a [f32],
+    bc: &'a [f32],
+    d: &'a [f32],
+    xz: &'a [f32],
+    state: Option<&'a [f32]>,
+    m: MambaDims,
+}
+
+/// The scan of channels `[c0, c1)` of row `r`: the recurrence over time of
+/// each channel's states. `fast` computes the decays of a channel's states
+/// together through `exp_approx`; the sum over the states is in the plain
+/// order either way.
+///
+/// SAFETY (caller): `y` addresses [rows, frames, inner] and `last` [rows,
+/// inner, states]; no other task writes channels `[c0, c1)` of row `r`.
+#[inline(always)]
+unsafe fn scan_cells(
+    s: ScanIn,
+    r: usize,
+    c0: usize,
+    c1: usize,
+    y: *mut f32,
+    last: *mut f32,
+    fast: bool,
+) {
+    let (t, inner, ns) = (s.m.frames, s.m.inner, s.m.states);
+    let ld = s.m.dt_rank + 2 * ns;
+    let mut h = vec![0f32; ns];
+    let mut decay = vec![0f32; ns];
+    for c in c0..c1 {
+        match s.state {
+            Some(st) => h.copy_from_slice(&st[(r * inner + c) * ns..][..ns]),
+            None => h.iter_mut().for_each(|v| *v = 0.0),
+        }
+        let rate = &s.a[c * ns..(c + 1) * ns];
+        for ti in 0..t {
+            let at = (r * t + ti) * inner + c;
+            let row = (r * t + ti) * ld;
+            let step = s.delta[at];
+            let x = s.u[at];
+            let drive = step * x;
+            let bb = &s.bc[row + s.m.dt_rank..row + s.m.dt_rank + ns];
+            let cc = &s.bc[row + s.m.dt_rank + ns..row + s.m.dt_rank + 2 * ns];
+            if fast {
+                for (dv, rv) in decay.iter_mut().zip(rate) {
+                    *dv = exp_approx(step * rv);
+                }
+            } else {
+                for (dv, rv) in decay.iter_mut().zip(rate) {
+                    *dv = (step * rv).exp();
+                }
+            }
+            for ((hv, dv), bv) in h.iter_mut().zip(&decay).zip(bb) {
+                *hv = dv * *hv + drive * bv;
+            }
+            let mut out = 0f32;
+            for (hv, cv) in h.iter().zip(cc) {
+                out += hv * cv;
+            }
+            out += x * s.d[c];
+            let g = s.xz[(r * t + ti) * 2 * inner + inner + c];
+            // SAFETY: inside [rows, frames, inner], in this task's channels.
+            unsafe { *y.add(at) = out * silu(g) };
+        }
+        // SAFETY: inside [rows, inner, states], in this task's channels.
+        unsafe { std::ptr::copy_nonoverlapping(h.as_ptr(), last.add((r * inner + c) * ns), ns) };
+    }
+}
+
+/// `scan_cells` with the fast exponential, compiled for AVX2 and FMA.
+///
+/// SAFETY (caller): as `scan_cells`, and the processor has AVX2 and FMA.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn scan_cells_avx2(s: ScanIn, r: usize, c0: usize, c1: usize, y: *mut f32, last: *mut f32) {
+    // SAFETY: forwarded from the caller's contract.
+    unsafe { scan_cells(s, r, c0, c1, y, last, true) }
+}
+
+/// Whether the vector form of the scan is used: the lever, and a processor
+/// with AVX2 and FMA.
+fn vector_scan() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        super::levers::get().cpu_fast_exp
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,39 +788,50 @@ pub fn scan(
     y: &mut [f32],
     last: &mut [f32],
 ) {
+    let _probe = super::profile::scope("cpu scan");
     let (t, inner, ns) = (m.frames, m.inner, m.states);
-    let ld = m.dt_rank + 2 * ns;
-    y.par_chunks_mut(t * inner)
-        .zip(last.par_chunks_mut(inner * ns))
-        .enumerate()
-        .for_each(|(r, (yr, lr))| {
-            let mut h = vec![0f32; ns];
-            for c in 0..inner {
-                match state {
-                    Some(st) => h.copy_from_slice(&st[(r * inner + c) * ns..][..ns]),
-                    None => h.iter_mut().for_each(|v| *v = 0.0),
-                }
-                let rate = &a[c * ns..(c + 1) * ns];
-                for ti in 0..t {
-                    let at = (r * t + ti) * inner + c;
-                    let row = (r * t + ti) * ld;
-                    let step = delta[at];
-                    let x = u[at];
-                    let drive = step * x;
-                    let bb = &bc[row + m.dt_rank..row + m.dt_rank + ns];
-                    let cc = &bc[row + m.dt_rank + ns..row + m.dt_rank + 2 * ns];
-                    let mut out = 0f32;
-                    for n in 0..ns {
-                        h[n] = (step * rate[n]).exp() * h[n] + drive * bb[n];
-                        out += h[n] * cc[n];
-                    }
-                    out += x * d[c];
-                    let g = xz[(r * t + ti) * 2 * inner + inner + c];
-                    yr[ti * inner + c] = out * silu(g);
-                }
-                lr[c * ns..(c + 1) * ns].copy_from_slice(&h);
-            }
-        });
+    let rows = y.len() / (t * inner).max(1);
+    assert!(
+        y.len() == rows * t * inner && last.len() >= rows * inner * ns,
+        "scan buffers do not match the dimensions"
+    );
+    let s = ScanIn {
+        u,
+        delta,
+        a,
+        bc,
+        d,
+        xz,
+        state,
+        m,
+    };
+    let vector = vector_scan();
+    // The channels of a row are independent, so the work is cut by row and
+    // by runs of channels: a stream's scan along the bands has only as many
+    // rows as the block has frames, and cut by rows alone it kept a few
+    // threads busy and the rest idle.
+    let run = if super::levers::get().cpu_scan_channels {
+        64.min(inner).max(1)
+    } else {
+        inner.max(1)
+    };
+    let runs = inner.div_ceil(run);
+    let (yp, lp) = (SendPtr(y.as_mut_ptr()), SendPtr(last.as_mut_ptr()));
+    (0..rows * runs).into_par_iter().for_each(|task| {
+        let (yp, lp) = (yp, lp);
+        let (r, c0) = (task / runs, (task % runs) * run);
+        let c1 = (c0 + run).min(inner);
+        #[cfg(target_arch = "x86_64")]
+        if vector {
+            // SAFETY: the buffers were checked above, each task has its own
+            // channels of its own row, and `vector_scan` found AVX2 and FMA.
+            unsafe { scan_cells_avx2(s, r, c0, c1, yp.0, lp.0) };
+            return;
+        }
+        // SAFETY: the buffers were checked above and each task has its own
+        // channels of its own row.
+        unsafe { scan_cells(s, r, c0, c1, yp.0, lp.0, vector) };
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +845,7 @@ pub fn compact(
     keep: usize,
     table: Option<(&[f32], &[f32])>,
 ) {
+    let _probe = super::profile::scope("cpu compact");
     let half = d / 2;
     dst[..bh * capacity * d]
         .par_chunks_mut(capacity * d)

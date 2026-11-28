@@ -141,6 +141,7 @@ impl Device {
     /// `cpu`, `rocm`/`hip`/`gpu` (optionally `:N`), or `auto` (a HIP GPU when
     /// one loads, else the CPU).
     pub fn parse(spec: Option<&str>) -> Result<Device> {
+        cpu::init_threads();
         let spec = spec.unwrap_or("auto").to_ascii_lowercase();
         let (kind, index) = match spec.split_once(':') {
             Some((k, i)) => (k.to_string(), i.parse::<i32>()?),

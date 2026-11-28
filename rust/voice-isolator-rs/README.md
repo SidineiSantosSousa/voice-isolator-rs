@@ -17,6 +17,13 @@ No GPU SDK is needed to build. On Windows without Visual Studio, use the GNU too
 
 ## Compared with the original
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../benchmark/assets/speed-dark.svg">
+    <img src="../benchmark/assets/speed-light.svg" alt="Seconds to process 10.77 s of speech: the original on the CPU, the port on the CPU and the port on a Radeon RX 7900 XT, offline and streaming" width="100%">
+  </picture>
+</p>
+
 The original's quality boards (Inworld VIBE) cannot be recomputed outside Inworld: its evaluation set is not
 distributed. What was measured instead, with the original Python package installed beside the port on one
 machine (Ryzen 7 7800X3D, Radeon RX 7900 XT), is in [`../benchmark/README.md`](../benchmark/README.md):
@@ -29,11 +36,11 @@ machine (Ryzen 7 7800X3D, Radeon RX 7900 XT), is in [`../benchmark/README.md`](.
 | | Offline | Streaming | Peak memory, offline |
 | --- | --- | --- | --- |
 | original, PyTorch on the CPU | 43.9 s | 34.9 s | 7.1 GB |
-| port, CPU | 22.4 s | 64.0 s | 1.6 GB |
+| port, CPU | 19.4 s | 28.3 s | 1.6 GB |
 | port, RX 7900 XT | 0.92 s | 1.73 s | 0.4 GB |
 
-On the CPU the port is about twice as fast offline and about twice as slow streaming; neither runs in real time
-there. On the GPU the port runs both faster than real time. The original was not run on a GPU.
+On the CPU the port is about 2.3 times as fast offline and 1.2 times as fast streaming; neither runs in real
+time there. On the GPU the port runs both faster than real time. The original was not run on a GPU.
 
 ## Installer
 

@@ -3,6 +3,23 @@
 What was asked: redo the benchmarks of the original's README for the Rust
 port. What could be done, and what could not.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
+    <img src="assets/speed-light.svg" alt="Seconds to process 10.77 s of speech: the original on the CPU, the port on the CPU and the port on a Radeon RX 7900 XT, offline and streaming" width="100%">
+  </picture>
+</p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/memory-dark.svg">
+    <img src="assets/memory-light.svg" alt="Peak memory of the process, offline, 10.77 s of speech: 7.1 GB for the original, 1.6 GB and 0.4 GB for the port" width="100%">
+  </picture>
+</p>
+
+The charts are drawn by [`build_charts.py`](build_charts.py) from
+[`results.jsonl`](results.jsonl), in the look of the repository's own board
+charts; the same numbers are in the tables below.
+
 ## The VIBE boards cannot be redone
 
 The original README ranks systems on Inworld VIBE (0.768 for the Voice
@@ -43,11 +60,11 @@ package's render of the same file ([`parity.py`](parity.py)).
 |---|---|---|---|---|
 | offline | 3 s of speech with hiss | CPU | 1.2e-7 | 134.9 dB |
 | offline | 3 s | RX 7900 XT | 1.8e-7 | 133.5 dB |
-| offline | 10.77 s (`demo/examples/sample_14.wav`) | CPU | 1.8e-7 | 135.1 dB |
+| offline | 10.77 s (`demo/examples/sample_14.wav`) | CPU | 1.8e-7 | 135.2 dB |
 | offline | 10.77 s | RX 7900 XT | 1.8e-7 | 133.8 dB |
-| streaming, 500 ms pushes | 3 s | CPU | 1.3e-7 | 133.6 dB |
+| streaming, 500 ms pushes | 3 s | CPU | 1.5e-7 | 132.7 dB |
 | streaming | 3 s | RX 7900 XT | 1.6e-7 | 132.2 dB |
-| streaming | 10.77 s | CPU | 2.1e-7 | 134.4 dB |
+| streaming | 10.77 s | CPU | 2.1e-7 | 133.4 dB |
 | streaming | 10.77 s | RX 7900 XT | 1.8e-7 | 133.0 dB |
 
 The renders agree to float32 round-off: the difference sits 132 to 135 dB
@@ -76,10 +93,10 @@ clip through the same procedure (`examples/bench_speed.rs`).
 | Mode | | Cold pass | Warm median | Times real time |
 |---|---|---|---|---|
 | offline | original, CPU | 7.66 s | 7.65 s | 0.4 |
-| | port, CPU | 3.94 s | 3.92 s | 0.8 |
+| | port, CPU | 3.65 s | 3.65 s | 0.8 |
 | | port, RX 7900 XT | 0.46 s | 0.16 s | 18.6 |
 | streaming | original, CPU | 7.16 s | 7.12 s | 0.4 |
-| | port, CPU | 16.01 s | 15.45 s | 0.2 |
+| | port, CPU | 6.80 s | 6.43 s | 0.5 |
 | | port, RX 7900 XT | 0.70 s | 0.39 s | 7.6 |
 
 ### Speech clips, with memory
@@ -93,28 +110,29 @@ rows it does not count the card's own memory.
 | Mode | Clip | | Warm median | Times real time | Peak memory |
 |---|---|---|---|---|---|
 | offline | 3 s | original, CPU | 7.94 s | 0.38 | 3.0 GB |
-| | | port, CPU | 4.03 s | 0.74 | 0.8 GB |
+| | | port, CPU | 3.73 s | 0.80 | 0.8 GB |
 | | | port, RX 7900 XT | 0.16 s | 18.5 | 0.4 GB |
 | offline | 10.77 s | original, CPU | 43.9 s | 0.25 | 7.1 GB |
-| | | port, CPU | 22.4 s | 0.48 | 1.6 GB |
+| | | port, CPU | 19.4 s | 0.55 | 1.6 GB |
 | | | port, RX 7900 XT | 0.92 s | 11.7 | 0.4 GB |
 | streaming | 3 s | original, CPU | 8.13 s | 0.37 | 1.0 GB |
-| | | port, CPU | 16.2 s | 0.19 | 0.6 GB |
+| | | port, CPU | 6.63 s | 0.45 | 0.5 GB |
 | | | port, RX 7900 XT | 0.40 s | 7.5 | 0.3 GB |
 | streaming | 10.77 s | original, CPU | 34.9 s | 0.31 | 1.8 GB |
-| | | port, CPU | 64.0 s | 0.17 | 1.3 GB |
+| | | port, CPU | 28.3 s | 0.38 | 1.3 GB |
 | | | port, RX 7900 XT | 1.73 s | 6.2 | 0.3 GB |
 
 ### What the numbers say
 
-- **Offline on the CPU the port is about twice as fast** as the original
-  (22.4 s against 43.9 s for 10.77 s of audio) in a quarter of the memory
+- **Offline on the CPU the port is about 2.3 times as fast** as the original
+  (19.4 s against 43.9 s for 10.77 s of audio) in a quarter of the memory
   (1.6 GB against 7.1 GB).
-- **Streaming on the CPU the port is about twice as slow** as the original
-  (64.0 s against 34.9 s). The port's CPU backend was written for
-  correctness, with the GPU as the realtime route. The likely reason, not
-  measured here, is the stream's many small matrix products, which PyTorch's
-  CPU kernels handle better.
+- **Streaming on the CPU the port is about 1.2 times as fast** (28.3 s
+  against 34.9 s). In the first run of this comparison it was twice as slow
+  (64.0 s): its CPU backend had been written for correctness. The changes
+  that closed the gap, each measured against a control, are in
+  [`../optimisation/PLAN.md`](../optimisation/PLAN.md); the earlier lines are
+  kept in `results.jsonl`, marked `before_cpu_optimisation`.
 - **On the CPU neither runs in real time**, offline or streaming.
 - **The port on the RX 7900 XT runs both modes faster than real time** (12 to
   19 times offline, 6 to 8 times streaming). This is not a like-for-like
@@ -139,6 +157,8 @@ python ..\..\bench\scripts\speedtest.py --model ..\..\models\denoiser.safetensor
 cargo run --release --example bench_speed -- offline rocm:0 in.wav port.wav 2
 # the two renders
 python parity.py original.wav port.wav
+# the charts, from results.jsonl
+python build_charts.py
 ```
 
 The raw lines of every run are in [`results.jsonl`](results.jsonl).

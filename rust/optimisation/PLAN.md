@@ -256,3 +256,55 @@ renders correlate 0.996 and 0.997 with the Voice Isolator's, the noisy input
 0.920: on that clip (one voice over noise) they do the same job. No
 measurement was made on the material where they are expected to fall short
 (music, several voices), and nobody compared them by ear.
+
+## The CPU backend (2026-11-28)
+
+The comparison with the original package (`benchmark/README.md`) showed the
+port twice as slow as PyTorch when streaming on the CPU: 64.0 s against 34.9 s
+for 10.77 s of audio. The same method, on the CPU this time: a profile first
+(`VOICE_ISOLATOR_PROFILE=2` now times the CPU backend's operations too), then
+one lever per experiment, control and candidate alternated twice from one
+binary, the render compared with the original's each time.
+
+Measured on the 3 s fixture through a stream fed 500 ms at a time, one pass
+a run, Ryzen 7 7800X3D. The profile before any change: 75 % of the time in
+matrix products, the largest of which ran at the throughput of one core.
+
+| # | Lever | What it changes | Control | Candidate | Verdict |
+|---|---|---|---|---|---|
+| C1 | `cpu_split_columns` | a product of few rows against a wide weight is cut over the weight's columns, not over the rows: each task of the old cut copied ("packed") the whole 4 MB weight to multiply eight rows | 15.83, 16.81 s | 9.29, 10.15 s | **accepted**: -40 % |
+| C2 | `cpu_physical_threads` | one worker per physical core (8) instead of per hardware thread (16) | streaming 9.22, 9.14 s; offline 4.00, 4.06 s | streaming 9.27, 9.17 s; offline 5.32, 5.39 s | **rejected**: nothing streaming, 33 % slower offline. A single earlier run with `RAYON_NUM_THREADS=8` had shown 8.1 s against 9.5 s: one unpaired run, and wrong |
+| C3 | `cpu_fast_exp` | the Mamba scan computes the decays of a channel's states together, through an exponential written so that the compiler vectorises it (AVX2 and FMA, found at run time) | 8.87, 9.25 s | 8.53, 8.44 s | **accepted**: -6 % |
+| C4 | `cpu_scan_channels` | the scan is cut by runs of 64 channels as well as by rows: along the bands a block has only as many rows as frames, so four threads worked and twelve waited | 8.40, 8.47 s | 7.75, 7.78 s | **accepted**: -8 % |
+| C5 | `cpu_coarse_tasks` | simple element-wise loops hand out pieces of about 32 thousand values instead of one row of 512 | streaming 7.85, 8.04 s; offline 3.85, 3.79 s | streaming 7.57, 7.54 s; offline 4.04, 3.64 s | **accepted**: -5 % streaming, nothing offline |
+| - | pieces of C1 | 8, 16 (one per thread), 32 or 64 pieces | | 7.81, 7.57, 8.28, 8.58 s | one per thread stays |
+| C6 | `cpu_gemm_crate` | products of a stream's shape (few rows, and batches of a few rows) through the `gemm` crate instead of `matrixmultiply` cut into tasks here | streaming 7.56, 7.53 s; offline 3.60, 3.68 s | streaming 6.90, 6.87 s; offline 3.67, 3.61 s | **accepted** in this form: -9 % streaming, nothing offline. For every product it was 3 % slower offline, so products of many rows stay as they were |
+
+After C6, inside the same levers and not measured apart: the convolution's
+SiLU through the same exponential, and every product of at most 512 rows
+through the crate (6.88 s to 6.75 s together).
+
+Result, on the comparison's clips (median of warm passes):
+
+| | Before | Now | The original |
+|---|---|---|---|
+| streaming, 3 s | 16.2 s | 6.63 s | 8.13 s |
+| streaming, 10.77 s | 64.0 s | 28.3 s | 34.9 s |
+| offline, 3 s | 4.03 s | 3.73 s | 7.94 s |
+| offline, 10.77 s | 22.4 s | 19.4 s | 43.9 s |
+
+The renders did not move: against the original's they differ by at most
+2.1e-7 (132.7 to 135.2 dB under the signal), as before. The goldens, the
+parity and the batch tests pass with the levers on and with all of them off;
+the CPU goldens take 53 s instead of 97 s.
+
+Left alone:
+
+- GELU through an approximation of erf. It is 5 % of the time, and the best
+  cheap approximation is good to about 1e-7 in erf, which would move the
+  renders away from the original's by more than everything else here.
+- About 1.2 s of the 6.9 s that is not in the backend's operations (the
+  transform, the stream's bookkeeping, copies). Not profiled.
+- The stream on the CPU still takes 2.6 times real time. The products run at
+  roughly a third of what the processor's vector units could do; the rest of
+  the distance is a better small-matrix kernel, not a switch.

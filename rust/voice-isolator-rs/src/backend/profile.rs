@@ -54,3 +54,23 @@ pub fn report() -> Vec<(String, u64, Duration)> {
     rows.sort_by_key(|a| std::cmp::Reverse(a.2));
     rows
 }
+
+/// Times a stretch of host code under a name while profiling is on (the CPU
+/// backend's operations): the time is recorded when the value is dropped.
+pub struct Scope(Option<(String, std::time::Instant)>);
+
+pub fn scope(name: &str) -> Scope {
+    if enabled() {
+        Scope(Some((name.to_string(), std::time::Instant::now())))
+    } else {
+        Scope(None)
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some((name, started)) = self.0.take() {
+            record(name, started.elapsed());
+        }
+    }
+}

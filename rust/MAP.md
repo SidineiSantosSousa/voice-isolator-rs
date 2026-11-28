@@ -2,7 +2,7 @@
 
 Goal: a standalone Rust library and `voice-isolate` binary that isolates voices like the Python package,
 on the CPU or an AMD GPU through ROCm/HIP, and can serve as a live noise-suppressed microphone.
-Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-018).
+Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-019).
 Third-party models of the light engines: [THIRD_PARTY.md](THIRD_PARTY.md).
 Optimisation log: [optimisation/PLAN.md](optimisation/PLAN.md), ceilings in [optimisation/THEORY.md](optimisation/THEORY.md).
 Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`rust-anything analyze --whole-app`).
@@ -100,5 +100,5 @@ second pass have not been re-checked by a third.
   every 6 s) are untested.
 - The overload behaviour (a processor slower than real time) was reasoned through and unit-tested in its
   parts, not provoked on real hardware.
-- CPU streaming is about 5x slower than real time on 16 threads, and about twice as slow as the original
-  package on the same CPU (`benchmark/README.md`); the GPU is the realtime route.
+- CPU streaming is 2.6 times slower than real time on 16 threads (1.2 times faster than the original package
+  on the same CPU, `benchmark/README.md`, ADR-019); the GPU is the realtime route.

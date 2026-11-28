@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="438" viewBox="0 0 1040 438" role="img" aria-label="Seconds to process 10.77 s of speech, lower is better. In brackets: times real time.">
+<rect width="100%" height="100%" fill="#FFFFFF"/>
+<text x="28.0" y="36.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#57534B" text-anchor="start">Seconds to process 10.77 s of speech, lower is better. In brackets: times real time.</text>
+<line x1="330.0" y1="88.0" x2="330.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="330.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">0 s</text>
+<line x1="442.0" y1="88.0" x2="442.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="442.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">10 s</text>
+<line x1="554.0" y1="88.0" x2="554.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="554.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">20 s</text>
+<line x1="666.0" y1="88.0" x2="666.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="666.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">30 s</text>
+<line x1="778.0" y1="88.0" x2="778.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="778.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">40 s</text>
+<line x1="890.0" y1="88.0" x2="890.0" y2="372.0" stroke="#D7D2CC" stroke-width="1"/>
+<text x="890.0" y="390.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="middle">50 s</text>
+<line x1="450.6" y1="88.0" x2="450.6" y2="372.0" stroke="#69665E" stroke-width="1.5" stroke-dasharray="5 4"/>
+<text x="456.6" y="84.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="13.5" font-weight="normal" fill="#69665E" text-anchor="start">real time</text>
+<text x="28.0" y="94.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#57534B" text-anchor="start">Offline model</text>
+<path d="M330.0,111.0 h487.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-487.4 z" fill="#9A9089"/>
+<text x="316.0" y="128.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">original, PyTorch on the CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="829.4" y="128.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">43.9 s  (0.25x)</text>
+<path d="M330.0,147.0 h213.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-213.4 z" fill="#02793D"/>
+<text x="316.0" y="164.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="555.4" y="164.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">19.4 s  (0.55x)</text>
+<path d="M330.0,183.0 h6.3 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-6.3 z" fill="#02793D"/>
+<text x="316.0" y="200.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, Radeon RX 7900 XT</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="348.3" y="200.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">0.92 s  (12x)</text>
+<text x="28.0" y="254.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#57534B" text-anchor="start">Realtime model, streaming in 500 ms pushes</text>
+<path d="M330.0,271.0 h387.3 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-387.3 z" fill="#9A9089"/>
+<text x="316.0" y="288.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">original, PyTorch on the CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="729.3" y="288.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">34.9 s  (0.31x)</text>
+<path d="M330.0,307.0 h312.9 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-312.9 z" fill="#02793D"/>
+<text x="316.0" y="324.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, CPU</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="654.9" y="324.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">28.3 s  (0.38x)</text>
+<path d="M330.0,343.0 h15.4 a4,4 0 0 1 4,4 v14 a4,4 0 0 1 -4,4 h-15.4 z" fill="#02793D"/>
+<text x="316.0" y="360.0" font-family="Instrument Sans, Helvetica Neue, Helvetica, Arial, sans-serif" font-size="16" font-weight="normal" fill="#151613" text-anchor="end">port, Radeon RX 7900 XT</text>
+<text stroke="#FFFFFF" stroke-width="6" stroke-linejoin="round" paint-order="stroke" x="357.4" y="360.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600" fill="#151613" text-anchor="start">1.73 s  (6.2x)</text>
+<text x="1012.0" y="420.0" font-family="Geist Mono, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="normal" fill="#69665E" text-anchor="end">Ryzen 7 7800X3D, Radeon RX 7900 XT - rust/benchmark/results.jsonl</text>
+</svg>

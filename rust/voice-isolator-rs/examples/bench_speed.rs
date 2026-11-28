@@ -83,5 +83,20 @@ fn main() -> Result<()> {
         times.len(),
         y.len()
     );
+    // with VOICE_ISOLATOR_PROFILE set: where the time went, per operation
+    let report = voice_isolator::backend::profile::report();
+    let all: f64 = report.iter().map(|r| r.2.as_secs_f64()).sum();
+    if !report.is_empty() {
+        println!("profiled operations: {:.2} s over all passes", all);
+    }
+    for (name, count, time) in report.iter().take(24) {
+        println!(
+            "  {:>5.1}%  {:>8.2} s  {:>8} calls  {:>9.1} us/call  {name}",
+            100.0 * time.as_secs_f64() / all,
+            time.as_secs_f64(),
+            count,
+            1e6 * time.as_secs_f64() / *count as f64
+        );
+    }
     Ok(())
 }
