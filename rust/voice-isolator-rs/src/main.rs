@@ -518,8 +518,14 @@ fn run_live(args: &Args) -> Result<u8> {
                     Verdict::Uneven => "uneven: the processor stalled at times",
                     Verdict::TooSlow => "TOO SLOW for real time: use a faster processor (--device)",
                 };
+                // what was taken out of the microphone, when anything was
+                let removed = if s.removed_rms > 0.0 {
+                    format!(", removed {:.0} dB", 20.0 * s.removed_rms.max(1e-6).log10())
+                } else {
+                    String::new()
+                };
                 println!(
-                    "load {:.0}% of real time in {:.0} ms chunks, queue {:.0} ms, {} playback gap(s), dropped {:.2} s of input and {:.2} s of output: {verdict}",
+                    "load {:.0}% of real time in {:.0} ms chunks, queue {:.0} ms, {} playback gap(s), dropped {:.2} s of input and {:.2} s of output{removed}: {verdict}",
                     100.0 * s.load,
                     s.chunk_ms,
                     s.queue_ms,

@@ -255,6 +255,18 @@ impl Stream<'_> {
         }
     }
 
+    /// Samples that come out before the voice of the first sample that went
+    /// in. The Voice Isolator's stream holds samples back until their
+    /// latency of input has followed, so what comes out lines up with what
+    /// went in; the others give a sample out for each sample in, and are
+    /// late by their latency in the output itself.
+    pub fn lead_samples(&self) -> usize {
+        match self {
+            Stream::VoiceIsolator(_) => 0,
+            _ => self.latency_samples(),
+        }
+    }
+
     pub fn push_mono(&mut self, samples: &[f32]) -> Result<Vec<f32>> {
         match self {
             Stream::VoiceIsolator(s) => s.push_mono(samples),

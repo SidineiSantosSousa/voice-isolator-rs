@@ -215,7 +215,64 @@ pub struct LiveStatus {
     pub dropped_output_s: f64,
     pub input_peak: f32,
     pub output_peak: f32,
+    /// The level (root mean square) of what the engine took out of the
+    /// input since the last status: the input minus the voice.
+    pub removed_rms: f32,
     pub verdict: Verdict,
+}
+
+/// What an engine takes out of its input: the input minus the voice, sample
+/// for sample, as a level. The voice's sample `k` is the input's sample
+/// `k - lead`, where `lead` is the stream's `lead_samples`.
+///
+/// The voice's own level says little about the isolation: its peaks are the
+/// voice's, with or without the noise. This is the noise.
+pub struct Removed {
+    /// Samples of voice still to come before the first that has an input.
+    lead: usize,
+    /// Input that its voice has not come out for yet.
+    waiting: VecDeque<f32>,
+    squares: f64,
+    count: usize,
+}
+
+impl Removed {
+    /// For a stream that is `lead` samples late in its output
+    /// (`Stream::lead_samples`).
+    pub fn new(lead: usize) -> Removed {
+        Removed {
+            lead,
+            waiting: VecDeque::new(),
+            squares: 0.0,
+            count: 0,
+        }
+    }
+
+    /// What went into the stream and what came out of that push.
+    pub fn feed(&mut self, input: &[f32], voice: &[f32]) {
+        self.waiting.extend(input);
+        let skipped = self.lead.min(voice.len());
+        self.lead -= skipped;
+        for v in &voice[skipped..] {
+            let Some(x) = self.waiting.pop_front() else {
+                break;
+            };
+            self.squares += ((x - v) as f64).powi(2);
+            self.count += 1;
+        }
+    }
+
+    /// The level of what was removed since the last call (0 when nothing
+    /// came out), and a new start.
+    pub fn take_rms(&mut self) -> f32 {
+        let rms = if self.count > 0 {
+            (self.squares / self.count as f64).sqrt() as f32
+        } else {
+            0.0
+        };
+        (self.squares, self.count) = (0.0, 0);
+        rms
+    }
 }
 
 pub enum LiveEvent {
@@ -738,6 +795,7 @@ pub fn run(
     // spend that before any audio is waiting
     engine.warm_up()?;
     let mut session = engine.stream()?;
+    let mut removed = Removed::new(session.lead_samples());
     let mut to_model = StreamResampler::new(in_rate, model_rate);
     let mut to_device = StreamResampler::new(model_rate, out_rate);
     // a stop requested during start-up ends here: the devices close without
@@ -869,6 +927,7 @@ pub fn run(
             let voice = session.push_mono(&at_model)?;
             let at_device = to_device.push(&voice);
             let spent = t.elapsed();
+            removed.feed(&at_model, &voice);
             busy += spent;
             busy_a += spent;
             heard += chunk.len();
@@ -913,6 +972,7 @@ pub fn run(
                 dropped_output_s: dropped_out as f64 / out_rate as f64,
                 input_peak: in_peak,
                 output_peak: out_peak,
+                removed_rms: removed.take_rms(),
                 verdict: verdict(load, dropped_in > 0, gaps > 0 || dropped_out > 0),
             }));
             (busy, heard, dropped_in, dropped_out, gaps) = (Duration::ZERO, 0, 0, 0, 0);
@@ -936,6 +996,28 @@ mod tests {
             primed,
             played: true,
         }
+    }
+
+    #[test]
+    fn what_was_removed_is_the_input_minus_the_voice_at_the_streams_delay() {
+        // a stream three samples late that halves its input
+        let x: Vec<f32> = (1..=10).map(|i| i as f32).collect();
+        let mut y = vec![0.0; 3];
+        y.extend(x.iter().map(|v| v / 2.0));
+        let mut removed = Removed::new(3);
+        // in pieces that do not line up: 4 in and 2 out, then the rest
+        removed.feed(&x[..4], &y[..2]);
+        assert_eq!(removed.take_rms(), 0.0);
+        removed.feed(&x[4..], &y[2..10]);
+
+        // the voice of inputs 1 to 7 has come out: half of each was removed
+        let want = ((1..=7).map(|i| (i as f64 / 2.0).powi(2)).sum::<f64>() / 7.0).sqrt();
+        assert!((removed.take_rms() as f64 - want).abs() < 1e-6);
+        // a new start, and a stream that changes nothing removes nothing
+        assert_eq!(removed.take_rms(), 0.0);
+        let mut untouched = Removed::new(0);
+        untouched.feed(&x, &x);
+        assert_eq!(untouched.take_rms(), 0.0);
     }
 
     #[test]

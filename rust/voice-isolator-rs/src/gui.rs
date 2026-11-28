@@ -53,7 +53,10 @@ struct Gui {
     status: Option<LiveStatus>,
     /// The meters, falling slowly from their last peak.
     input_level: f32,
-    output_level: f32,
+    /// The level of what the engine is taking out of the microphone.
+    removed_level: f32,
+    /// The same, in dB, for the bar's text; None when nothing is removed.
+    removed_db: Option<f32>,
     self_check: Option<SelfCheck>,
     /// Since when the processor has been slower than real time, if it is.
     overloaded_since: Option<Instant>,
@@ -107,6 +110,12 @@ fn session_output(
     }
 }
 
+/// A level in [0, 1] in dB, when it is on the meter's scale (above -60 dB).
+fn decibels(level: f32) -> Option<f32> {
+    let db = 20.0 * level.max(1e-9).log10();
+    (db > -60.0).then_some(db)
+}
+
 /// A peak in [0, 1] as a meter position: -60 dB to 0 dB.
 fn meter(peak: f32) -> f32 {
     if peak <= 0.0 {
@@ -144,7 +153,8 @@ impl Gui {
             phase: Phase::Idle,
             status: None,
             input_level: 0.0,
-            output_level: 0.0,
+            removed_level: 0.0,
+            removed_db: None,
             self_check: None,
             overloaded_since: None,
             switch_to: None,
@@ -339,7 +349,8 @@ impl Gui {
                 }
                 SessionMessage::Event(LiveEvent::Status(s)) => {
                     self.input_level = self.input_level.max(meter(s.input_peak));
-                    self.output_level = self.output_level.max(meter(s.output_peak));
+                    self.removed_level = self.removed_level.max(meter(s.removed_rms));
+                    self.removed_db = decibels(s.removed_rms);
                     self.overloaded_since =
                         overload_start(self.overloaded_since, s.load, Instant::now());
                     self.status = Some(s);
@@ -625,11 +636,14 @@ impl Gui {
             String::new(),
             GREEN,
         );
+        // not the voice's level, which is the microphone's while someone
+        // speaks: what was taken out says what the model is doing
         bar(
             ui,
-            self.tr("Voz isolada", "Isolated voice"),
-            self.output_level,
-            String::new(),
+            self.tr("Ruído removido", "Noise removed"),
+            self.removed_level,
+            self.removed_db
+                .map_or(String::new(), |db| format!("{db:.0} dB")),
             GREEN,
         );
         if let Some(s) = self.status {
@@ -771,7 +785,7 @@ impl Gui {
         }
         // the meters fall back between reports
         self.input_level *= 0.92;
-        self.output_level *= 0.92;
+        self.removed_level *= 0.92;
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Voice Isolator");
@@ -1086,6 +1100,7 @@ mod tests {
                     dropped_output_s: 0.0,
                     input_peak: 0.3,
                     output_peak: 0.2,
+                    removed_rms: 0.05,
                     verdict,
                 });
                 assert!(frame(&mut g) > 0);
@@ -1145,6 +1160,7 @@ mod tests {
             dropped_output_s: 0.0,
             input_peak: 0.3,
             output_peak: 0.2,
+            removed_rms: 0.05,
             verdict: Verdict::TooSlow,
         });
         for engine in [EngineKind::VoiceIsolator, EngineKind::Dtln] {

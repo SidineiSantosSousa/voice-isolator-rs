@@ -375,3 +375,30 @@ Testing these, the window's self-check put its test recording on the Windows mic
 ran, since the saved choice was "use as the Windows microphone". A self-check fed from a file now plays
 into the cable and leaves the default microphone alone (`gui.rs::session_output`, with a unit test; not
 run in a window since).
+
+## ADR-022: The window shows what was removed, and version 1.1.0
+Status: accepted (2026-11-28)
+Context: the window had two level bars, "Microfone" and "Voz isolada". The user watched a session fed with
+a noisy recording, saw the two bars at the same height and asked why the voice had not been isolated. It
+had: a bar of peaks shows the voice, which is as loud with the noise as without it (on that recording the
+peak is -3.1 dB before and after, while the pauses fall from -28 dB to -62 dB).
+Decision: the second bar is now "Ruído removido" / "Noise removed": the level of the input minus the voice,
+sample for sample, over each status interval (`live::Removed`, `LiveStatus::removed_rms`), with its value
+in dB on the bar. The command line prints the same figure in its status line. To line the two up the
+engine's stream says how late its output is in samples (`Stream::lead_samples`): the Voice Isolator's
+realtime stream holds samples back and is not late at all in that sense, the others are late by their
+latency. `examples/engine_file.rs` used the latency for all of them and saved the Voice Isolator's renders
+43 ms early; it now uses the same figure.
+The version is 1.1.0: since 1.0.1 the window says when the processor cannot keep up, DeepFilterNet3 runs on
+a GPU (ADR-020), a session has two quality settings (ADR-021) and this bar.
+Checks: `sample_14.wav` through each engine gives -28.2 dB removed for the Voice Isolator (realtime and
+max-quality), -28.0 dB for DeepFilterNet3 and -33.8 dB for DTLN, against pauses at -27.9 dB in the
+recording; before the stream said how late it was the realtime figure was -18.4 dB, and a search for the
+best alignment found it 2048 samples off. A unit test covers the bookkeeping. The window was pictured with
+the bar at -34 dB (DTLN).
+Consequences: the bar rises with the noise, stays up while someone speaks over it and is empty on a clean
+or silent microphone. It is everything the model took out, so an alteration of the voice counts too. The
+voice's own level is no longer shown; `LiveStatus::output_peak` still carries it.
+A self-check of the window fed from a file used to become the Windows microphone for its nine seconds, and
+applications listening to the microphone got the test recording. It now plays into the cable and leaves
+the default microphone alone (`gui.rs::session_output`).

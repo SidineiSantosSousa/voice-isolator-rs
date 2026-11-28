@@ -1,6 +1,6 @@
 [package]
 name = "voice-isolator-rs"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust port of Inworld Voice Isolator: 48 kHz voice isolation, offline or streaming, on the CPU or an AMD GPU through ROCm/HIP."

@@ -103,6 +103,10 @@ scale-invariant signal-to-distortion ratio over 12 mixes of clean speech and the
 (`examples/quality_probe.rs`): 20.26 dB for the realtime model, 20.59 with `quality`, 21.41 with
 `max-quality`, 21.56 for the offline model given the whole clip.
 
+While a session runs the window shows the microphone's level and, under it, the level of what is being
+removed from it ("Ruído removido"): the voice's own level would say nothing, since it is as loud with the
+noise as without. The command line prints the same figure in its status line.
+
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
 `economy` 80 ms chunks (19 to 20 %).

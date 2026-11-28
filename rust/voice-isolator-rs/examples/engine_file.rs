@@ -52,6 +52,7 @@ fn main() -> Result<()> {
         (((chunk_ms / 1000.0 * rate as f64) / frame as f64).round() as usize).max(1) * frame;
 
     let mut stream = engine.stream()?;
+    let mut removed = voice_isolator::live::Removed::new(stream.lead_samples());
     let mut y = Vec::with_capacity(x.len());
     let (mut busy, mut worst, mut fed) = (0f64, 0f64, 0usize);
     let begun = Instant::now();
@@ -65,13 +66,15 @@ fn main() -> Result<()> {
         }
         fed += piece.len();
         let t = Instant::now();
-        y.extend(stream.push_mono(piece)?);
+        let voice = stream.push_mono(piece)?;
         let dt = t.elapsed().as_secs_f64();
+        removed.feed(piece, &voice);
+        y.extend(voice);
         busy += dt;
         worst = worst.max(dt);
     }
-    // the stream holds its latency back: drop it from the front, pad the end
-    let delay = stream.latency_samples().min(y.len());
+    // a stream that is late in its output: drop that from the front, pad the end
+    let delay = stream.lead_samples().min(y.len());
     let mut aligned = y[delay..].to_vec();
     aligned.resize(x.len(), 0.0);
     audio::save_audio(&args[4], &resample(&aligned, rate, sr), sr, Subtype::Float)?;
@@ -86,6 +89,14 @@ fn main() -> Result<()> {
         100.0 * busy / seconds,
         1000.0 * worst,
         loaded
+    );
+    // what the engine took out, as a live session's status reports it
+    let level = |v: f64| 20.0 * v.max(1e-9).log10();
+    let input = (x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+    println!(
+        "removed {:.1} dB (root mean square; the input is {:.1} dB)",
+        level(removed.take_rms() as f64),
+        level(input)
     );
     // with VOICE_ISOLATOR_PROFILE set: where the GPU's time went, per call
     for (name, count, time) in voice_isolator::backend::profile::report().iter().take(16) {

@@ -18,6 +18,9 @@ Como usar
   melhor isolamento e cerca de 0,8 s de atraso (para gravacao e transmissao).
 - Marque "Usar como microfone do Windows" e clique em Iniciar. Os aplicativos
   passam a gravar de "CABLE Output".
+- Com a sessao ativa, a barra "Ruido removido" mostra o nivel do que esta
+  sendo tirado do microfone. Ela sobe com o ruido e fica vazia quando o
+  microfone esta limpo ou mudo.
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz
