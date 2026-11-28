@@ -100,4 +100,5 @@ second pass have not been re-checked by a third.
   every 6 s) are untested.
 - The overload behaviour (a processor slower than real time) was reasoned through and unit-tested in its
   parts, not provoked on real hardware.
-- CPU streaming is about 5x slower than real time on 16 threads; the GPU is the realtime route.
+- CPU streaming is about 5x slower than real time on 16 threads, and about twice as slow as the original
+  package on the same CPU (`benchmark/README.md`); the GPU is the realtime route.

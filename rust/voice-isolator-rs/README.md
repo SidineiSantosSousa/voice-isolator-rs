@@ -15,6 +15,26 @@ cargo build --release
 No GPU SDK is needed to build. On Windows without Visual Studio, use the GNU toolchain
 (`rustup default stable-x86_64-pc-windows-gnu`).
 
+## Compared with the original
+
+The original's quality boards (Inworld VIBE) cannot be recomputed outside Inworld: its evaluation set is not
+distributed. What was measured instead, with the original Python package installed beside the port on one
+machine (Ryzen 7 7800X3D, Radeon RX 7900 XT), is in [`../benchmark/README.md`](../benchmark/README.md):
+
+- **Same output.** On every clip, offline and streaming, CPU and GPU, the port's render differs from the
+  original package's by at most 2.1e-7 per sample, 132 to 135 dB under the signal. The original's VIBE scores
+  (0.768 and 0.718) therefore describe this port's output too; Inworld measured them on the Python package.
+- **Speed, 10.77 s of speech, warm:**
+
+| | Offline | Streaming | Peak memory, offline |
+| --- | --- | --- | --- |
+| original, PyTorch on the CPU | 43.9 s | 34.9 s | 7.1 GB |
+| port, CPU | 22.4 s | 64.0 s | 1.6 GB |
+| port, RX 7900 XT | 0.92 s | 1.73 s | 0.4 GB |
+
+On the CPU the port is about twice as fast offline and about twice as slow streaming; neither runs in real time
+there. On the GPU the port runs both faster than real time. The original was not run on a GPU.
+
 ## Installer
 
 `../installer/build-msi.ps1` builds `VoiceIsolator-<version>-x64.msi` from a release build: the two programs, the
