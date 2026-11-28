@@ -20,6 +20,10 @@ mod options;
 #[cfg(windows)]
 #[path = "gui/shell.rs"]
 mod shell;
+#[path = "gui/startup.rs"]
+mod startup;
+#[path = "gui/supervise.rs"]
+mod supervise;
 #[cfg(windows)]
 #[path = "gui/win.rs"]
 mod win;
@@ -82,6 +86,9 @@ enum Phase {
     Starting,
     Running(Box<LiveInfo>),
     Failed(String),
+    /// A session is wanted and what is named here is not there yet: it is
+    /// looked for again every few seconds.
+    Waiting(String),
 }
 
 struct Gui {
@@ -128,6 +135,22 @@ struct Gui {
     wake: Option<Wake>,
     /// Notifications to show, as (title, text): the tray's thread takes them.
     notices: Vec<(String, String)>,
+    /// The specs of the processors that are there now; the chosen one stays
+    /// in `processors` when it is not.
+    available: Vec<String>,
+    /// A session is asked for: running, starting, or waiting for a device.
+    want_running: bool,
+    /// When to try to start again, while waiting.
+    next_attempt: Option<Instant>,
+    /// The start was asked for by hand: the default microphone is taken as
+    /// it is, not compared with the last session's.
+    accept_default_input: bool,
+    /// The microphone the last session used when the choice was "default".
+    last_input: String,
+    /// Whether Windows will start the program at sign-in, as the registry
+    /// has it, and when that was last read.
+    starts_with_windows: bool,
+    startup_read: Option<Instant>,
 }
 
 fn system_is_portuguese() -> bool {
@@ -204,6 +227,13 @@ impl Gui {
         let processor = usize::from(processors.len() > 1);
         let cable = devices.cables.iter().any(|c| c.2);
         Gui {
+            available: processors.iter().map(|p| p.0.clone()).collect(),
+            want_running: false,
+            next_attempt: None,
+            accept_default_input: false,
+            last_input: String::new(),
+            starts_with_windows: false,
+            startup_read: None,
             portuguese: system_is_portuguese(),
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
@@ -255,6 +285,14 @@ impl Gui {
         {
             gui.page = Page::Options;
         }
+        // the program may have moved since it was set to start with Windows
+        if gui.self_check.is_none() {
+            let found = startup::registry::command();
+            let wanted = gui.options.start_with_windows;
+            if let Some(command) = startup::repair(wanted, &gui.run_command(), found.as_deref()) {
+                startup::registry::write_command(&command);
+            }
+        }
         gui
     }
 
@@ -281,20 +319,26 @@ impl Gui {
                 continue;
             };
             match key {
-                "input" if value.is_empty() || self.devices.inputs.iter().any(|n| n == value) => {
-                    self.input = value.to_string()
-                }
-                "output" if self.devices.outputs.iter().any(|n| n == value) => {
-                    self.output = value.to_string()
-                }
+                // a device or a processor that is away now is still the
+                // choice: at sign-in a headset, the cable or the GPU's driver
+                // may be a moment late
+                "input" => self.input = value.to_string(),
+                "output" if !value.is_empty() => self.output = value.to_string(),
                 "processor" => {
-                    if let Some(i) = self.processors.iter().position(|p| p.0 == value) {
-                        self.processor = i;
-                    }
+                    self.processor = match self.processors.iter().position(|p| p.0 == value) {
+                        Some(i) => i,
+                        None => {
+                            let name = match value.strip_prefix("rocm:") {
+                                Some(index) => format!("GPU {index}"),
+                                None => value.to_string(),
+                            };
+                            self.processors.push((value.to_string(), name));
+                            self.processors.len() - 1
+                        }
+                    };
                 }
-                "as_microphone" => {
-                    self.as_microphone = value == "1" && self.plain_cable().is_some()
-                }
+                "as_microphone" => self.as_microphone = value == "1",
+                "last_input" => self.last_input = value.to_string(),
                 "lookahead" => {
                     self.lookahead = value
                         .parse()
@@ -321,7 +365,7 @@ impl Gui {
     /// The choices and the options as the lines of the settings file.
     fn settings_text(&self) -> String {
         let mut text = format!(
-            "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\nlisten={}\nlisten_device={}\nlisten_volume={:.2}\n",
+            "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\nlisten={}\nlisten_device={}\nlisten_volume={:.2}\nlast_input={}\n",
             self.input,
             self.output,
             self.processors
@@ -334,7 +378,8 @@ impl Gui {
             if self.portuguese { "pt" } else { "en" },
             u8::from(self.listen),
             self.listen_device,
-            self.listen_volume
+            self.listen_volume,
+            self.last_input
         );
         text.push_str(&self.options.lines());
         text
@@ -367,8 +412,46 @@ impl Gui {
         chosen.map(|c| (c.0.as_str(), c.1.as_str()))
     }
 
+    /// A session is there or is wanted: the choices are not to be changed.
     fn busy(&self) -> bool {
-        self.session.is_some()
+        self.session.is_some() || self.want_running
+    }
+
+    /// The command "start with Windows" puts in the registry for this copy.
+    fn run_command(&self) -> String {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        startup::command_line(&exe, self.options.start_minimized)
+    }
+
+    /// Reads what Windows will do at sign-in, at most every two seconds: it
+    /// can be changed from Settings while the window is open.
+    fn read_startup(&mut self) {
+        let fresh = self
+            .startup_read
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
+        // a test and the self-check leave the registry alone
+        if fresh || cfg!(test) || self.self_check.is_some() {
+            return;
+        }
+        self.starts_with_windows = startup::registry::enabled();
+        self.startup_read = Some(Instant::now());
+    }
+
+    /// Turns starting with Windows on or off, in the registry.
+    fn set_startup(&mut self, on: bool) {
+        self.options.start_with_windows = on;
+        self.starts_with_windows = on;
+        if cfg!(test) || self.self_check.is_some() {
+            return;
+        }
+        if on {
+            startup::registry::turn_on(&self.run_command());
+        } else {
+            startup::registry::turn_off();
+        }
+        self.startup_read = None;
     }
 
     fn refresh_devices(&mut self) {
@@ -381,21 +464,30 @@ impl Gui {
         }
     }
 
-    /// Takes a new device listing and drops the choices it no longer holds.
+    /// Takes a new device listing. The choices stay as they are, there or
+    /// not: a headset that is off is still the microphone that was chosen.
     fn refresh_devices_from(&mut self, devices: AudioDevices) {
         self.devices = devices;
-        if !self.input.is_empty() && !self.devices.inputs.contains(&self.input) {
-            self.input.clear();
-        }
-        if !self.devices.outputs.contains(&self.output) {
+        if self.output.is_empty() {
             self.output = self.devices.default_output.clone().unwrap_or_default();
         }
-        if self.plain_cable().is_none() {
-            self.as_microphone = false;
+    }
+
+    /// A name, marked when what it names is not there.
+    fn marked(&self, name: &str, present: bool) -> String {
+        if present {
+            name.to_string()
+        } else {
+            format!("{name} ({})", self.tr("indisponível", "unavailable"))
         }
     }
 
     fn start(&mut self) {
+        // a test never opens a microphone or loads a model
+        if cfg!(test) {
+            self.phase = Phase::Starting;
+            return;
+        }
         // a setting of the Voice Isolator alone, kept from before another
         // model was chosen (from the tray, where no row corrects it)
         if self.engine != EngineKind::VoiceIsolator && self.gpu_use.needs_voice_isolator() {
@@ -442,11 +534,12 @@ impl Gui {
         }));
     }
 
-    /// Starts a session, or asks the one there is to end.
+    /// Asks for a session, or ends the one there is (or the wait for one).
     fn toggle(&mut self) {
-        match &self.session {
-            Some(session) => session.stop(),
-            None => self.start(),
+        if self.busy() {
+            self.request_stop();
+        } else {
+            self.request_start(true);
         }
     }
 
@@ -456,6 +549,8 @@ impl Gui {
         self.session = None;
         self.status = None;
         self.switch_to = None;
+        self.want_running = false;
+        self.next_attempt = None;
         self.phase = Phase::Idle;
     }
 
@@ -496,6 +591,7 @@ impl Gui {
         let (state, text) = match &self.phase {
             Phase::Idle => (TrayState::Stopped, self.tr("parado", "stopped")),
             Phase::Starting => (TrayState::Waiting, self.tr("iniciando", "starting")),
+            Phase::Waiting(_) => (TrayState::Waiting, self.tr("aguardando", "waiting")),
             Phase::Failed(_) => (TrayState::Failed, self.tr("erro", "error")),
             Phase::Running(_) if self.muted => (TrayState::Muted, self.tr("mudo", "muted")),
             Phase::Running(_) if too_slow => {
@@ -557,6 +653,7 @@ impl Gui {
         if ended && !reported {
             self.session = None;
             self.status = None;
+            self.want_running = false;
             self.phase = Phase::Failed(
                 self.tr(
                     "a sessão terminou de forma inesperada",
@@ -568,6 +665,17 @@ impl Gui {
         for message in messages {
             match message {
                 SessionMessage::Event(LiveEvent::Started(info)) => {
+                    // "the default" was this microphone: a start the program
+                    // makes by itself will want the same one
+                    let from_a_file = self
+                        .self_check
+                        .as_ref()
+                        .is_some_and(|c| c.input_file.is_some());
+                    if self.input.is_empty() && !from_a_file && self.last_input != info.input {
+                        self.last_input = info.input.clone();
+                        self.save_settings();
+                    }
+                    self.accept_default_input = false;
                     self.phase = Phase::Running(Box::new(info))
                 }
                 SessionMessage::Event(LiveEvent::Status(s)) => {
@@ -586,6 +694,10 @@ impl Gui {
                     self.overloaded_since = None;
                     if error.is_some() {
                         self.switch_to = None;
+                    }
+                    // ended to start again with another model: still wanted
+                    if self.switch_to.is_none() {
+                        self.want_running = false;
                     }
                     self.phase = error.map_or(Phase::Idle, Phase::Failed);
                 }
@@ -689,7 +801,7 @@ impl Gui {
                             None => default_text.to_string(),
                         }
                     } else {
-                        self.input.clone()
+                        self.marked(&self.input, self.devices.inputs.contains(&self.input))
                     };
                     egui::ComboBox::from_id_salt("input")
                         .width(width)
@@ -708,7 +820,7 @@ impl Gui {
                 ui.add_enabled_ui(editable && !self.as_microphone, |ui| {
                     let shown = match (&cable, self.as_microphone) {
                         (Some(render), true) => render.clone(),
-                        _ => self.output.clone(),
+                        _ => self.marked(&self.output, self.devices.outputs.contains(&self.output)),
                     };
                     egui::ComboBox::from_id_salt("output")
                         .width(width)
@@ -723,7 +835,9 @@ impl Gui {
 
                 ui.label("");
                 let microphone = self.plain_cable().map(|(_, capture)| capture.to_string());
-                ui.add_enabled_ui(editable && microphone.is_some(), |ui| {
+                // without a cable the box can still be cleared, not ticked
+                let can_change = microphone.is_some() || self.as_microphone;
+                ui.add_enabled_ui(editable && can_change, |ui| {
                     ui.vertical(|ui| {
                         let label = self.tr(
                             "Usar como microfone do Windows",
@@ -775,7 +889,9 @@ impl Gui {
                     let shown = self
                         .processors
                         .get(self.processor)
-                        .map_or(String::new(), |p| p.1.clone());
+                        .map_or(String::new(), |p| {
+                            self.marked(&p.1, self.processor_present())
+                        });
                     egui::ComboBox::from_id_salt("processor")
                         .width(width)
                         .selected_text(shown)
@@ -905,6 +1021,10 @@ impl Gui {
                 ),
             },
             Phase::Failed(e) => (format!("{}: {e}", self.tr("Erro", "Error")), RED),
+            Phase::Waiting(what) => (
+                format!("{} {what}…", self.tr("Aguardando", "Waiting for")),
+                YELLOW,
+            ),
         };
         ui.label(RichText::new(text).color(color));
         let Phase::Running(info) = &self.phase else {
@@ -1058,6 +1178,7 @@ impl Gui {
                     Phase::Starting => "starting".to_string(),
                     Phase::Running(i) => format!("running on {}", i.processor),
                     Phase::Failed(e) => format!("failed: {e}"),
+                    Phase::Waiting(what) => format!("waiting for {what}"),
                 }
             );
             // ends the session and waits: the microphone is back before the window goes
@@ -1079,6 +1200,7 @@ impl Gui {
                 self.start();
             }
         }
+        self.keep_running(Instant::now());
         self.apply_controls();
     }
 
@@ -1104,6 +1226,39 @@ impl Gui {
     fn options_ui(&mut self, ui: &mut egui::Ui) {
         let before = self.options.clone();
         ui.add_space(6.0);
+        ui.strong(self.tr("Inicialização", "Startup"));
+        // the box shows what Windows will do, which Settings can change too
+        self.read_startup();
+        let mut start = self.starts_with_windows;
+        let label = self.tr("Iniciar com o Windows", "Start with Windows");
+        if ui
+            .add_enabled(cfg!(windows), egui::Checkbox::new(&mut start, label))
+            .changed()
+        {
+            self.set_startup(start);
+        }
+        let label = self.tr(
+            "Ao iniciar com o Windows, abrir só na bandeja",
+            "When started with Windows, open in the tray only",
+        );
+        if ui
+            .checkbox(&mut self.options.start_minimized, label)
+            .changed()
+            && self.starts_with_windows
+        {
+            // the way of starting is part of what the registry holds
+            self.set_startup(true);
+        }
+        let label = self.tr(
+            "Ligar automaticamente ao abrir",
+            "Turn on automatically when opened",
+        );
+        ui.checkbox(&mut self.options.auto_start, label);
+        ui.small(self.tr(
+            "Se o microfone, o cabo ou a GPU ainda não estiverem prontos, o programa espera por eles: não troca por outros.",
+            "If the microphone, the cable or the GPU is not ready yet, the program waits for it: it does not take another.",
+        ));
+        ui.add_space(8.0);
         ui.strong(self.tr("Bandeja", "Tray"));
         ui.horizontal_wrapped(|ui| {
             ui.label(self.tr("Ao fechar a janela:", "When the window is closed:"));
@@ -1172,7 +1327,7 @@ impl Gui {
             self.settings_ui(ui);
             ui.add_space(14.0);
             let (label, enabled) = match (&self.phase, self.busy()) {
-                (Phase::Starting, _) => (self.tr("Cancelar", "Cancel"), true),
+                (Phase::Starting | Phase::Waiting(_), _) => (self.tr("Cancelar", "Cancel"), true),
                 (_, true) => (self.tr("Parar", "Stop"), true),
                 (_, false) => (self.tr("Iniciar", "Start"), true),
             };
@@ -1386,6 +1541,15 @@ fn instance_name() -> String {
 }
 
 fn main() -> eframe::Result {
+    // what the uninstaller runs: what the program put in the registry (the
+    // value that starts it with Windows, the name of its notifications) is
+    // taken out, and nothing else happens
+    if std::env::args().any(|a| a == "--unregister") {
+        startup::registry::turn_off();
+        #[cfg(windows)]
+        notify::unregister();
+        return Ok(());
+    }
     // the self-check is a window on its own: no tray, nothing kept running,
     // and it runs beside a copy of the program that is in use
     let self_check = std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_some();
@@ -1428,6 +1592,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let core = Arc::new(Mutex::new(Gui::new()));
+            // "turn on when opened": by the program, so with the microphone
+            // of the last session and nothing else
+            if !self_check && lock(&core).options.auto_start {
+                lock(&core).request_start(false);
+            }
             let visible = Arc::new(AtomicBool::new(true));
             {
                 let (ctx, visible) = (cc.egui_ctx.clone(), visible.clone());
@@ -1531,10 +1700,94 @@ mod tests {
                 "CABLE Output (VB-Audio Virtual Cable)"
             ))
         );
+        // a cable that went away is still what was chosen: the session
+        // waits for it instead of playing somewhere else
         let mut none = gui();
+        none.portuguese = false;
         none.devices.cables.clear();
         none.refresh_devices_from(none.devices.clone());
-        assert!(!none.as_microphone);
+        assert!(none.as_microphone);
+        assert_eq!(none.missing().as_deref(), Some("virtual audio cable"));
+    }
+
+    #[test]
+    fn a_choice_that_is_away_stays_and_is_waited_for() {
+        let mut g = gui();
+        assert_eq!(g.missing(), None);
+        // the saved choices name a headset and a GPU that are not there yet
+        g.read_settings("input=Microfone (sem fio)\nprocessor=rocm:1\nas_microphone=1\n");
+        assert_eq!(g.input, "Microfone (sem fio)");
+        assert_eq!(g.processors[g.processor], ("rocm:1".into(), "GPU 1".into()));
+        assert!(!g.processor_present());
+        assert!(g.settings_text().contains("input=Microfone (sem fio)\n"));
+        assert!(g.settings_text().contains("processor=rocm:1\n"));
+
+        // asked to start, it waits, naming the processor first
+        g.request_start(false);
+        assert!(matches!(&g.phase, Phase::Waiting(what) if what == "GPU 1"));
+        assert!(g.busy() && g.session.is_none());
+        // the driver comes up: now it is the microphone it waits for
+        g.set_processors(vec![
+            ("cpu".into(), "CPU".into()),
+            ("rocm:0".into(), "GPU 0 - Test".into()),
+            ("rocm:1".into(), "GPU 1 - Integrated".into()),
+        ]);
+        assert_eq!(g.processors[g.processor].0, "rocm:1");
+        let later = Instant::now() + supervise::DEVICE_CHECK;
+        g.keep_running(later);
+        assert!(matches!(&g.phase, Phase::Waiting(what) if what == "Microfone (sem fio)"));
+        // before the next look nothing is tried
+        g.devices.inputs.push("Microfone (sem fio)".into());
+        g.keep_running(later);
+        assert!(matches!(g.phase, Phase::Waiting(_)));
+        // the headset is on: it starts, with that microphone and that GPU
+        g.keep_running(later + supervise::DEVICE_CHECK);
+        assert!(matches!(g.phase, Phase::Starting));
+        assert_eq!(
+            (g.input.as_str(), g.next_attempt),
+            ("Microfone (sem fio)", None)
+        );
+
+        // waiting can be cancelled
+        let mut g = gui();
+        g.read_settings("input=Microfone (sem fio)\n");
+        g.toggle();
+        assert!(matches!(g.phase, Phase::Waiting(_)));
+        g.toggle();
+        assert!(matches!(g.phase, Phase::Idle) && !g.busy());
+    }
+
+    #[test]
+    fn the_default_microphone_is_not_swapped_for_another_in_silence() {
+        let mut g = gui();
+        g.portuguese = false;
+        // the last session used the headset, as "the default"
+        g.last_input = "Microfone (sem fio)".into();
+        // at sign-in Windows has fallen back on another microphone
+        g.request_start(false);
+        assert!(matches!(&g.phase, Phase::Waiting(what) if what == "Microfone (sem fio)"));
+        // a person pressing Start takes the default as it is
+        g.request_stop();
+        g.request_start(true);
+        assert!(matches!(g.phase, Phase::Starting));
+        // and when the headset is the default again, so does the program
+        let mut g = gui();
+        g.last_input = "Microfone (USB)".into();
+        g.request_start(false);
+        assert!(matches!(g.phase, Phase::Starting));
+    }
+
+    #[test]
+    fn starting_with_windows_is_an_option_and_a_registry_value() {
+        let mut g = gui();
+        // a test never reaches the registry: only the option moves
+        g.set_startup(true);
+        assert!(g.options.start_with_windows && g.starts_with_windows);
+        assert!(g.run_command().ends_with("\" --minimized"));
+        g.options.start_minimized = false;
+        assert!(g.run_command().ends_with('"'));
+        g.set_startup(false);
+        assert!(!g.options.start_with_windows);
     }
 
     #[test]
@@ -1545,6 +1798,8 @@ mod tests {
             g.phase = Phase::Idle;
             assert!(frame(&mut g) > 0);
             g.phase = Phase::Starting;
+            assert!(frame(&mut g) > 0);
+            g.phase = Phase::Waiting("Microfone (sem fio)".into());
             assert!(frame(&mut g) > 0);
             g.phase = Phase::Failed("the input device stopped".into());
             assert!(frame(&mut g) > 0);

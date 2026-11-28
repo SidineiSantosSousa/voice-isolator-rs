@@ -27,6 +27,11 @@ fn register() {
     });
 }
 
+/// Takes the name back out of the registry: the program is being removed.
+pub fn unregister() {
+    let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey(app_id_key());
+}
+
 /// Shows a notification, without a sound: this is an audio program.
 pub fn show(title: &str, text: &str) -> Result<(), String> {
     register();

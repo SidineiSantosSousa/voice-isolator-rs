@@ -15,6 +15,14 @@ pub struct Options {
     pub minimize_to_tray: bool,
     /// The notice "still running in the tray" was shown once already.
     pub tray_notice_shown: bool,
+    /// Start with Windows. What Windows will do is in the registry, and the
+    /// window shows that; this records that it was asked for, so that the
+    /// registry is corrected when the program has moved.
+    pub start_with_windows: bool,
+    /// When started with Windows, open in the tray only.
+    pub start_minimized: bool,
+    /// Start the session, with the saved choices, as the program opens.
+    pub auto_start: bool,
 }
 
 impl Default for Options {
@@ -23,6 +31,9 @@ impl Default for Options {
             close_to_tray: true,
             minimize_to_tray: false,
             tray_notice_shown: false,
+            start_with_windows: false,
+            start_minimized: true,
+            auto_start: false,
         }
     }
 }
@@ -39,6 +50,9 @@ impl Options {
             "close_to_tray" => self.close_to_tray = flag(value),
             "minimize_to_tray" => self.minimize_to_tray = flag(value),
             "tray_notice_shown" => self.tray_notice_shown = flag(value),
+            "start_with_windows" => self.start_with_windows = flag(value),
+            "start_minimized" => self.start_minimized = flag(value),
+            "auto_start" => self.auto_start = flag(value),
             _ => return false,
         }
         true
@@ -47,10 +61,14 @@ impl Options {
     /// The options as lines of the settings file.
     pub fn lines(&self) -> String {
         format!(
-            "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n",
+            "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n\
+             start_with_windows={}\nstart_minimized={}\nauto_start={}\n",
             u8::from(self.close_to_tray),
             u8::from(self.minimize_to_tray),
             u8::from(self.tray_notice_shown),
+            u8::from(self.start_with_windows),
+            u8::from(self.start_minimized),
+            u8::from(self.auto_start),
         )
     }
 }
@@ -75,6 +93,9 @@ mod tests {
             close_to_tray: false,
             minimize_to_tray: true,
             tray_notice_shown: true,
+            start_with_windows: true,
+            start_minimized: false,
+            auto_start: true,
         };
         assert_eq!(read_all(&changed.lines()), changed);
         assert_eq!(read_all(&Options::default().lines()), Options::default());
@@ -88,5 +109,6 @@ mod tests {
         assert_eq!(read_all(old), Options::default());
         let o = Options::default();
         assert!(o.close_to_tray && !o.minimize_to_tray && !o.tray_notice_shown);
+        assert!(!o.start_with_windows && o.start_minimized && !o.auto_start);
     }
 }
