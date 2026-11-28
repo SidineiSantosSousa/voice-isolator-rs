@@ -52,7 +52,7 @@ tensors are accepted and widened to float32.
 Consequences: training checkpoints must be exported to safetensors first; the error says so.
 
 ## ADR-005: `unsafe` lives at the foreign boundaries
-Status: accepted (2026-11-27), extended by ADR-010
+Status: accepted (2026-11-27), extended by ADR-010 and amended by ADR-023 (`gui/win.rs`)
 Context: calling HIP is FFI, the CPU GEMM (matrixmultiply) takes raw pointers, and Windows audio endpoints are COM.
 Decision: `unsafe` appears only in `backend/hip.rs` (every HIP, hiprtc and hipBLAS call), `backend/cpu.rs`
 (sgemm calls and disjoint parallel writes) and `winmic.rs` (COM calls), each block with a `SAFETY` comment.
@@ -405,3 +405,141 @@ the default microphone alone (`gui.rs::session_output`).
 The 1.1.0 installer was built and installed over 1.0.1 without switches (16 s): 1541 files, one product
 registered at 1.1.0, the two programs identical to the build, and the installed `voice-isolate` rendered a
 file on the GPU with the libraries it carries. No live session was run from the installed copy.
+
+## ADR-023: The window becomes a tray application, and version 1.2.0
+Status: accepted (2026-11-28)
+Context: the window was something opened to start a session and closed to end it. The user runs it all day
+(a wireless headset that goes away when it is switched off, the virtual cable as the Windows microphone,
+DeepFilterNet3 on the integrated GPU) and asked for a program that stays: in the tray, started with Windows,
+recovering by itself, controlled without its window. Seven items were asked for, in order, a commit each.
+Decision:
+- **Who owns the session.** A hidden window is not drawn, and with eframe the window's code runs only when
+  it is drawn. So the state (`Gui`) is shared (`Arc<Mutex<Gui>>`): the window is a view of it, and a thread
+  of its own for the tray (`gui/shell.rs`) has the icon, its menu, the global hotkeys and a tick every
+  quarter of a second that moves the session's state on (`Gui::tick`: what the session reported, the tries
+  that are due, the notifications). Showing the window again is done from that thread through Windows
+  (`ShowWindow`), not through the window's loop, which is asleep.
+- **Item 1, tray.** The icon is drawn in code (`gui/icon.rs`), one picture per state: stopped, on, waiting,
+  error, overloaded, muted. A left click shows the window; the menu opens it, turns the session on and off,
+  mutes, chooses the model and quits. The close button hides to the tray by default (or quits), minimizing
+  can too, `--minimized` starts there, and a notice says once that the program is still running. Only
+  "Sair" and a real close end the session and restore the microphone.
+- **Item 2, one copy.** A mutex named after the user; a second copy signals the first through a named event
+  and leaves, and the first shows its window. With `--minimized` it just leaves. The self-check claims
+  nothing.
+- **Item 3, startup.** "Start with Windows" is a value under the user's `Run` key with the program's path in
+  quotes (`gui/startup.rs`), written and removed by the box, corrected as the program opens when it names
+  another path, and shown as Windows will act on it (`StartupApproved\\Run` is read too). A session is now
+  something that is *wanted* (`gui/supervise.rs`): when the saved microphone, the cable, the output or the
+  GPU is not there, the window says what it waits for and looks again every 3 s. Nothing is swapped for
+  what happens to be there: the choices are kept as they are, away or not (a listing without them used to
+  erase them), and when the choice is "the default microphone" a start the program makes by itself wants
+  the microphone the last session used.
+- **Item 4, recovery.** A session that ends with an error or whose thread dies is started again after 2, 5,
+  15 and 30 s, then every minute, the count starting over after a minute of running; each try looks for
+  the devices first, so a headset that is off is waited for. A start by hand that never ran is shown, not
+  repeated. One notification at the fall, one when it is back, one when it stops for good, one each time
+  the processor starts to lag (`tauri-winrt-notification`, under an application id the program registers
+  for the current user).
+- **Item 5, quick control.** Mute (silence) and bypass (the microphone unprocessed, with the voice's delay)
+  are read by the running loop (`live::LiveControls`), so neither restarts the session. Three global
+  hotkeys, off by default (`global-hotkey`, on the tray's thread); one that is not a key combination or
+  that another program holds is said beside its field.
+- **Item 6, audio.** The strength of the removal: `voice + (1 - s) * (input - voice)` with the input lined
+  up by the delay line the "noise removed" meter had (`live::shape`); at 100 % the samples are the voice's,
+  bit for bit, and at 0 % the input's. Listening to the output on a second device, with its own volume,
+  was asked for again while this work was under way and was done first; it is on the main page.
+- **Item 7.** High priority raises the process's class. The window's place and size are kept. A log in the
+  cache folder (`voice-isolate-gui.log`, put aside at 256 KB) has a line for each change of state, each
+  notification and each request to close. "Restore defaults" resets the options page.
+- **Told to close.** `voice-isolate-gui --quit` asks the running copy, through a second named event, to
+  leave as by "Sair", and waits until it is gone. The hidden top-level window of ADR-014 also records a
+  WM_CLOSE and an end of session with ENDSESSION_CLOSEAPP, the Restart Manager's way
+  (`winmic::close_asked`). Either way the session ends, the microphone is restored and the icon goes.
+- **`unsafe`** (amending ADR-005): the window's own Win32 calls are in one new module, `gui/win.rs`, each
+  block with a `SAFETY` comment: showing and hiding the window, the message loop of the tray's thread, the
+  named mutex and event, the process priority, the bounds of the screens. The tray icon, its menu, the
+  hotkeys, the notifications and the registry go through crates (`tray-icon`, `global-hotkey`,
+  `tauri-winrt-notification`, `winreg`), all Windows-only dependencies.
+- **Settings.** One `key=value` line per option in `gui-settings.txt`; a file of 1.1.0 loads with the
+  defaults and unknown keys are skipped.
+- **The installer.** `build-msi.ps1` gained two actions. `CloseApp` runs the installed program with
+  `--quit` before the files are looked at, when this product is installed or the version being replaced is
+  1.2.0 or later (found by a second, detect-only row of `Upgrade`); an older version is not run, since it
+  would open its window. `Unregister` runs it with `--unregister` at a removal that is not an upgrade's, and
+  the value under `Run` and the notifications' application id go with the program. `test-upgrade.ps1` and
+  `test-uninstall.ps1` now make their upgrades and their removal with the program open in the tray, and
+  check that it left by itself and that its `Run` value is gone.
+Audio threads and MMCSS: the audio library (cpal 0.15) sets its WASAPI threads to
+THREAD_PRIORITY_TIME_CRITICAL and does not register them with the multimedia scheduler ("Pro Audio").
+They only move samples between the device and a queue; the model runs on the session's thread. MMCSS was
+not added: it would mean patching the library or registering from inside its callbacks, for threads that
+already run above everything in their class. "High priority" raises the class instead, which lifts the
+session's thread with them.
+Checks: the gate at every commit (`cargo fmt --check`, `cargo clippy --release --all-targets -- -D warnings`,
+`cargo test --release`). New unit tests: the settings written and read back and a file of 1.1.0; the
+command line of the `Run` value, when it is rewritten and what the "off" of Settings looks like; the
+choices kept and waited for; the calendar of tries, the fall, the return and the single notifications; the
+mix of the strength (the two ends bit for bit), bypass and mute; the input lined up with the voice; the
+view and the menu of the tray; the hotkeys; the date of the log and its rotation; the options page in both
+languages; a request to close heard by the hidden window. No test touches the registry or the settings
+file of the person at the keyboard, and none opens a microphone.
+Driven on this Windows, by scripts, with a settings folder, an instance name and a registry value of
+their own and no session: a start with `--minimized` is hidden and uses no processor time; a click on the
+icon (the message the tray sends) shows the window, also after it was hidden again; the close button hides
+it and the notice is given once; a second copy leaves and the first shows its window; the `Run` value is
+corrected, left alone or not put back as it should be, and `--unregister` removes it; a saved microphone
+that is away is waited for and kept, and nothing is started; a hotkey is taken and released, and one that
+another program holds stops nothing; the place and size of the window come back; Windows took the
+notification; `--quit`, a WM_CLOSE to the hidden window and an end of session with ENDSESSION_CLOSEAPP
+each end the program by itself, in the tray or shown. Listening was driven at volume zero (the device
+opens, closes, and is reported away when it does not exist).
+Consequences, and what was not checked:
+- Nothing with a person in it was checked: no menu of the icon was clicked, no hotkey was pressed, no
+  session fell for real and came back, no sign-in, no sleep, no headset switched off and on, and nobody
+  heard the listening device, the strength at 50 % or bypass. The checklist below is for that.
+- The 1.2.0 installer was built and its tables read back; it was **not installed**: that would replace the
+  program in use on this machine. The two new actions and the new steps of the scripts have not run.
+- A plain `taskkill` does not end the program while its window is hidden: it reaches the main window
+  only, which is not being drawn. `--quit` is the way; `taskkill /F` leaves the cable as the microphone
+  until the program is next opened (the recovery of ADR-014).
+- An upgrade from 1.1.0 with 1.1.0 open is as before: 1.1.0 has no `--quit`, so its files are in use.
+- With "the default microphone" chosen, a start the program makes by itself waits for the microphone of
+  the last session. Someone who changes the Windows default on purpose sees "Aguardando ..." until they
+  press Cancel and Start once.
+- A start with `--minimized` shows the window for one frame before hiding it: eframe shows every window
+  after its first frame.
+- The Linux build was not compiled here. Everything of Windows is behind `cfg(windows)` and its crates are
+  Windows-only dependencies; on Linux there is no tray, so closing the window quits.
+- The binaries grew (the tray, hotkey and notification crates); listening on speakers feeds the
+  microphone back, which the hover text says.
+
+Checklist for a person at a real Windows (each line: do, then expect):
+1. Close the window with a session on. Expect: the icon stays, green; applications still record the voice;
+   a notification says the program is still running, this once only.
+2. Right-click the icon, "Desligar", then "Ligar", with the window hidden. Expect: the icon goes grey, then
+   yellow, then green, at once; "Modelo" restarts the session with the other model; "Silenciar" turns the
+   icon blue and applications get silence.
+3. Left-click the icon after the window has been hidden for several minutes. Expect: the window, at once.
+4. Start the program again from the Start menu while it is in the tray. Expect: the same window comes to
+   the front; no second icon.
+5. Tick "Iniciar com o Windows" and "Ligar automaticamente ao abrir", sign out and in. Expect: no window,
+   the icon in the tray, the session on by itself. In Settings > Apps > Startup, turn the item off:
+   the box in "Opções" shows it off within two seconds.
+6. Sign in with the headset off. Expect: the icon yellow, "Aguardando" and the name of the microphone of
+   the headset in the window, no session on another microphone. Switch the headset on: the session starts
+   by itself.
+7. With a session on, switch the headset off. Expect: one notification that the session fell; the window
+   counts down to the next try, then waits for the headset; switch it on: the session is back, with one
+   notification. "Cancelar" in between ends the tries.
+8. Put the computer to sleep with a session on and wake it. Expect: as in 7, back by itself.
+9. Set hotkeys for on/off, mute and bypass, and press each with another program in front. Expect: each
+   acts; a combination another program has shows "em uso por outro programa" beside its field.
+10. With a session on, tick "Ouvir a saída" on the headset. Expect: your own cleaned voice, a little late;
+    the volume slider acts at once. Press "Desvio": the noise is back, the voice unchanged. Move
+    "Intensidade" to 50 %: some of the noise is back.
+11. Install the 1.2.0 package over 1.1.0, then over itself, with the program in the tray and a session on
+    (`installer\test-upgrade.ps1`). Expect: the program leaves by itself, the Windows microphone is the
+    real one meanwhile, no reboot is asked for, every file is the new one.
+12. Remove it with the program in the tray and "Iniciar com o Windows" on (`installer\test-uninstall.ps1`).
+    Expect: the program leaves by itself; the value under `Run` is gone; the settings folder stays.

@@ -4,6 +4,10 @@
 # PATH, the settings and cache folder). Then installs the package again, so
 # the machine ends as it began.
 #
+# The removal is made with the program open in the tray and with the value
+# it writes for "start with Windows" in the registry: the program must leave
+# by itself, and its value must go with it.
+#
 #   powershell -ExecutionPolicy Bypass -File test-uninstall.ps1 -Msi <file.msi>
 param([string]$Msi)
 $ErrorActionPreference = "Stop"
@@ -32,12 +36,23 @@ function State([string]$label) {
 
 $installed = @(Products)
 if ($installed.Count -ne 1) { throw "expected one installed Voice Isolator, found $($installed.Count)" }
+# what the program itself writes: the value that starts it with Windows
+$run = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$hadRun = $null -ne (Get-ItemProperty $run -Name "VoiceIsolator" -ErrorAction SilentlyContinue)
+Set-ItemProperty $run -Name "VoiceIsolator" -Value ('"' + (Join-Path $dir "voice-isolate-gui.exe") + '" --minimized')
+$open = Start-Process (Join-Path $dir "voice-isolate-gui.exe") -ArgumentList "--minimized" -PassThru
+Start-Sleep -Seconds 4
+if ($open.HasExited) { throw "the installed program did not stay running" }
 $pathBefore = @(User-Path | Where-Object { $_ -notlike '*Voice Isolator*' })
 $dataBefore = (Get-ChildItem $data -Recurse -File -ErrorAction SilentlyContinue | Measure-Object).Count
 State "before"
 
 $p = Start-Process msiexec.exe -ArgumentList @('/x', $installed[0], '/qn', '/norestart', '/l*v', ('"' + (Join-Path $work 'uninstall.log') + '"')) -Wait -PassThru
 "msiexec /x exit code: $($p.ExitCode)"
+$gone = $open.WaitForExit(3000)
+"the program that was open in the tray left by itself: $gone"
+if (-not $gone) { $open.Kill() }
+"its value for starting with Windows is gone: " + ($null -eq (Get-ItemProperty $run -Name "VoiceIsolator" -ErrorAction SilentlyContinue))
 State "after removal"
 $pathAfter = @(User-Path)
 "the rest of the user's PATH unchanged: " + (($pathBefore -join ';') -eq ($pathAfter -join ';')) + " ($($pathAfter.Count) entries)"
@@ -46,3 +61,5 @@ $pathAfter = @(User-Path)
 $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $Msi + '"'), '/qn', '/norestart', '/l*v', ('"' + (Join-Path $work 'reinstall.log') + '"')) -Wait -PassThru
 "msiexec /i exit code: $($p.ExitCode)"
 State "after installing again"
+# as the machine began: with the value, if the person had it
+if ($hadRun) { Set-ItemProperty $run -Name "VoiceIsolator" -Value ('"' + (Join-Path $dir "voice-isolate-gui.exe") + '" --minimized') }

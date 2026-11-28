@@ -1,6 +1,6 @@
 # Builds a standalone installer (.msi) of the Rust Voice Isolator.
 #
-#   powershell -ExecutionPolicy Bypass -File build-msi.ps1 [-Version 1.1.0] [-Out <file.msi>]
+#   powershell -ExecutionPolicy Bypass -File build-msi.ps1 [-Version 1.2.0] [-Out <file.msi>]
 #
 # It needs nothing but Windows itself: the package is written through the
 # Windows Installer automation interface and its cabinets by makecab.exe.
@@ -20,9 +20,15 @@
 # The package installs for the current user, without elevation, into
 # %LOCALAPPDATA%\Programs\Voice Isolator, adds a Start menu shortcut and puts
 # the folder on the user's PATH; an older version is removed first.
+#
+# The program stays running in the tray. An update or a removal finds it
+# there and asks it to leave first (the CloseApp action: the installed
+# program run with --quit), which it does with the microphone restored. At
+# a removal the program also takes out what it wrote in the registry itself
+# (the Unregister action).
 
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.2.0",
     [string]$Target = (Join-Path $env:USERPROFILE ".cache\vi-rs-target\release"),
     [string]$Rocm = "C:\Program Files\AMD\ROCm\7.2",
     [string]$Work = (Join-Path $env:USERPROFILE ".cache\vi-msi"),
@@ -194,6 +200,7 @@ $tables = @(
     'CREATE TABLE `Environment` (`Environment` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL LOCALIZABLE, `Value` LONGCHAR LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Environment`)',
     'CREATE TABLE `Upgrade` (`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL PRIMARY KEY `UpgradeCode`, `VersionMin`, `VersionMax`, `Language`, `Attributes`)',
     'CREATE TABLE `LaunchCondition` (`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE PRIMARY KEY `Condition`)',
+    'CREATE TABLE `CustomAction` (`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255), `ExtendedType` LONG PRIMARY KEY `Action`)',
     'CREATE TABLE `InstallExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)',
     'CREATE TABLE `InstallUISequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)',
     'CREATE TABLE `AdminExecuteSequence` (`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT PRIMARY KEY `Action`)'
@@ -269,6 +276,21 @@ $execute = [ordered]@{
     PublishProduct = 6400; InstallFinalize = 6600
 }
 foreach ($a in $execute.Keys) { Sql 'INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (?, ?)' @($a, $execute[$a]) }
+# What the program itself put in the registry goes with it: the value that starts it with Windows and the
+# name of its notifications. The program takes them out (--unregister) before its files are removed, at a
+# removal that is not an upgrade's. Type 98: a program run from a folder (34), whose result is not waited
+# on to decide anything (64).
+Sql 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)' @("Unregister", 98, "INSTALLDIR", '"[INSTALLDIR]voice-isolate-gui.exe" --unregister')
+Sql 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (?, ?, ?)' @("Unregister", 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', 3400)
+# A copy of the program that is running, in the tray or not, is asked to leave before its files are looked
+# at: the installed program is run with --quit, which tells that copy to end as by "Sair" (the session
+# ended, the microphone restored) and waits until it is gone. There is a program to run when this product
+# is installed (a removal, a repair) and when the version being replaced is one that stays in the tray
+# and knows --quit: 1.2.0 on, which the second row of Upgrade finds without removing anything (258:
+# detect only, the lower end inclusive). An older version is not run: it would open its window.
+Sql 'INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `Attributes`, `ActionProperty`) VALUES (?, ?, ?, ?)' @($upgradeCode, "1.2.0", 258, "OLDTRAY")
+Sql 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)' @("CloseApp", 98, "INSTALLDIR", '"[INSTALLDIR]voice-isolate-gui.exe" --quit')
+Sql 'INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES (?, ?, ?)' @("CloseApp", 'Installed OR OLDTRAY', 1390)
 $ui = [ordered]@{ FindRelatedProducts = 25; LaunchConditions = 100; ValidateProductID = 700; CostInitialize = 800; FileCost = 900
     CostFinalize = 1000; MigrateFeatureStates = 1200; ExecuteAction = 1300 }
 foreach ($a in $ui.Keys) { Sql 'INSERT INTO `InstallUISequence` (`Action`, `Sequence`) VALUES (?, ?)' @($a, $ui[$a]) }

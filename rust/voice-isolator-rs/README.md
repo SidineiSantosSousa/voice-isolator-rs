@@ -111,6 +111,26 @@ noise as without. The command line prints the same figure in its status line.
 applications get. It can be turned on and off while a session runs; a device that is away is looked for
 again every five seconds and the session goes on without it.
 
+### The window as a program that stays running
+
+`voice-isolate-gui` lives in the tray. Closing its window hides it (the session and the Windows microphone
+stay as they are); the icon shows the state, a click brings the window back, and its menu turns the
+session on and off, mutes, chooses the model and quits. Only "Sair" ends it. The page "Opções" has the
+rest, each a line of `gui-settings.txt`:
+
+| Group | Options |
+| --- | --- |
+| Inicialização | start with Windows (a value under the user's `Run` key), open in the tray only (`--minimized`), turn on when opened |
+| Bandeja | what the close button does; minimize to the tray |
+| Recuperação | start the session again when it falls (after 2, 5, 15, 30 s, then every minute); Windows notifications |
+| Atalhos | global hotkeys for on/off, mute and bypass, off by default |
+| Áudio | strength of the removal (100 % is the voice alone, as before); high priority |
+
+When the saved microphone, the cable or the GPU is not there (a wireless headset that is off, a driver not
+up yet at sign-in) the program waits for it and says so; it does not take another microphone or the CPU
+instead. A second copy of the program shows the first one's window and leaves. A log,
+`voice-isolate-gui.log` in the cache folder, has a line for each change of state.
+
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
 `economy` 80 ms chunks (19 to 20 %).

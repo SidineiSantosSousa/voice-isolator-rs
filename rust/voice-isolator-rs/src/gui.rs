@@ -1790,7 +1790,9 @@ impl eframe::App for App {
         #[cfg(windows)]
         if let Some(shell) = self.shell.as_ref().filter(|s| s.alive()) {
             let closing = ctx.input(|i| i.viewport().close_requested());
-            if closing && gui.options.close_to_tray {
+            // a hidden window has no close button to press: the request is
+            // from outside (`taskkill`), and it closes the program
+            if closing && gui.options.close_to_tray && shell.window_shown() {
                 // to the tray: the session and the microphone stay as they are
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 gui.went_to_tray();
@@ -1856,6 +1858,22 @@ fn main() -> eframe::Result {
         startup::registry::turn_off();
         #[cfg(windows)]
         notify::unregister();
+        return Ok(());
+    }
+    // what an installer runs before it replaces or removes the program:
+    // the copy that is running, in the tray or not, is asked to leave as by
+    // "Sair" (the session ends, the microphone is restored), and this
+    // waits until it is gone
+    if std::env::args().any(|a| a == "--quit") {
+        #[cfg(windows)]
+        {
+            let gone = win::quit_instance(&instance_name(), Duration::from_secs(15));
+            log::write(if gone {
+                "--quit: no copy is running now"
+            } else {
+                "--quit: the running copy did not leave in time"
+            });
+        }
         return Ok(());
     }
     // the self-check is a window on its own: no tray, nothing kept running,

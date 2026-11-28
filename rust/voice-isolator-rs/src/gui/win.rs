@@ -91,13 +91,14 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// The claim of being the one copy of the program a user runs, and the
-/// signal by which another copy asks this one to show its window. Both are
-/// named objects of Windows, in the namespace of the user's session; they
-/// go when the process ends.
+/// signals by which another copy asks this one to show its window, or to
+/// leave. They are named objects of Windows, in the namespace of the user's
+/// session; they go when the process ends.
 pub struct Instance {
     /// The handles, as numbers so that this can move to the tray's thread.
     mutex: isize,
     signal: isize,
+    quit: isize,
 }
 
 /// What a copy of the program finds when it starts.
@@ -108,9 +109,9 @@ pub enum Claim {
     Second,
 }
 
-/// The auto-reset event of `name`, created or opened.
-fn signal_of(name: &str) -> Option<HANDLE> {
-    let name = wide(&format!("{name}.show"));
+/// The auto-reset event `what` of `name`, created or opened.
+fn signal_of(name: &str, what: &str) -> Option<HANDLE> {
+    let name = wide(&format!("{name}.{what}"));
     // SAFETY: `name` is a NUL-terminated string that outlives the call; the
     // event has no security attributes of its own.
     unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).ok() }
@@ -135,14 +136,47 @@ pub fn claim_instance(name: &str) -> Claim {
     };
     Claim::First(Instance {
         mutex,
-        signal: signal_of(name).map_or(0, |h| h.0 as isize),
+        signal: signal_of(name, "show").map_or(0, |h| h.0 as isize),
+        quit: signal_of(name, "quit").map_or(0, |h| h.0 as isize),
     })
+}
+
+/// Whether a copy of the program holds `name`.
+fn instance_running(name: &str) -> bool {
+    match claim_instance(name) {
+        // ours for an instant: dropped here, which gives it back
+        Claim::First(_) => false,
+        Claim::Second => true,
+    }
+}
+
+/// Asks the copy that holds `name` to leave, as by "Sair", and waits for it
+/// to be gone, for at most `patience`. Returns whether none is left.
+pub fn quit_instance(name: &str, patience: Duration) -> bool {
+    if !instance_running(name) {
+        return true;
+    }
+    if let Some(signal) = signal_of(name, "quit") {
+        // SAFETY: `signal` is the event handle just opened, closed here.
+        unsafe {
+            let _ = SetEvent(signal);
+            let _ = CloseHandle(signal);
+        }
+    }
+    let begun = std::time::Instant::now();
+    while begun.elapsed() < patience {
+        std::thread::sleep(Duration::from_millis(100));
+        if !instance_running(name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Asks the copy that holds `name` to show its window, and lets it come to
 /// the front though it is this process the user just started.
 pub fn signal_instance(name: &str) {
-    let Some(signal) = signal_of(name) else {
+    let Some(signal) = signal_of(name, "show") else {
         return;
     };
     // SAFETY: `signal` is the event handle just opened, closed here; the
@@ -155,23 +189,33 @@ pub fn signal_instance(name: &str) {
 }
 
 impl Instance {
-    /// Whether another copy asked for the window since the last call.
-    pub fn signalled(&self) -> bool {
-        if self.signal == 0 {
+    fn set(event: isize) -> bool {
+        if event == 0 {
             return false;
         }
-        // SAFETY: the handle is this instance's own event, open for as long
-        // as the instance lives; a wait of no time only reads its state.
-        unsafe { WaitForSingleObject(HANDLE(self.signal as *mut _), 0) == WAIT_OBJECT_0 }
+        // SAFETY: the handle is one of this instance's own events, open for
+        // as long as the instance lives; a wait of no time only reads it.
+        unsafe { WaitForSingleObject(HANDLE(event as *mut _), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// Whether another copy asked for the window since the last call.
+    pub fn signalled(&self) -> bool {
+        Instance::set(self.signal)
+    }
+
+    /// Whether another copy (`--quit`: an installer, a script) asked this
+    /// one to leave.
+    pub fn quit_asked(&self) -> bool {
+        Instance::set(self.quit)
     }
 }
 
 impl Drop for Instance {
     fn drop(&mut self) {
-        // SAFETY: the two handles were opened by `claim_instance` and are
+        // SAFETY: the handles were opened by `claim_instance` and are
         // closed once, here.
         unsafe {
-            for handle in [self.mutex, self.signal] {
+            for handle in [self.mutex, self.signal, self.quit] {
                 if handle != 0 {
                     let _ = CloseHandle(HANDLE(handle as *mut _));
                 }

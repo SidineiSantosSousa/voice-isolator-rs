@@ -2,7 +2,7 @@
 
 Goal: a standalone Rust library and `voice-isolate` binary that isolates voices like the Python package,
 on the CPU or an AMD GPU through ROCm/HIP, and can serve as a live noise-suppressed microphone.
-Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-019).
+Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-023).
 Third-party models of the light engines: [THIRD_PARTY.md](THIRD_PARTY.md).
 Optimisation log: [optimisation/PLAN.md](optimisation/PLAN.md), ceilings in [optimisation/THEORY.md](optimisation/THEORY.md).
 Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`rust-anything analyze --whole-app`).
@@ -25,6 +25,7 @@ Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`ru
 | optimisation switches and profile (new, ADR-015) | `backend/levers.rs`, `backend/profile.rs`, `examples/bench_stream.rs`, `bench_offline.rs`, `hw_probe.rs` | done | `optimisation/ledger.jsonl`; goldens with the levers on and with `-all` |
 | light engines (new, ADR-017): DTLN, DeepFilterNet3 | `engine.rs`, `dtln.rs`, `onnx.rs`, `dfn.rs`, `kernels.hip::dtln_*` | done | `tests/dtln.rs` (against the published graphs run by tract, and GPU against CPU); live sessions on the integrated GPU and the CPU; cable recordings |
 | quality settings of a live session (new, ADR-021) | `live.rs::GpuUse`, `windowed.rs`, `engine.rs` | done | `tests/windowed.rs` (the stream against the whole-clip render), unit tests of the window's bookkeeping and of the playback queue, `examples/quality_probe.rs` (what each setting buys), sessions in the window and from the command line |
+| the window as a tray application (new, ADR-023): tray icon and menu, one copy, start with Windows, waiting for devices, recovery, mute / bypass / hotkeys, strength, listening, log | `gui.rs`, `gui/{shell,win,icon,options,startup,supervise,notify,log}.rs`, `live.rs::{LiveControls,shape,Monitor}`, `winmic.rs::close_asked` | done | unit tests (settings of 1.1.0, the `Run` command line, the calendar of tries, the mix at 100 %, the options page in both languages); the scripts of `tests/tray/`, which drive the program on Windows without a session (hidden start, shown by the icon, second copy, registry value, hotkeys, log, request to close); what needs a person is the checklist of ADR-023 |
 | "noise removed" meter (new, ADR-022) | `live.rs::Removed`, `engine.rs::Stream::lead_samples`, `gui.rs` | done | unit test of the alignment; `examples/engine_file.rs` on each engine against the level of the recording's pauses; a picture of the window |
 | DeepFilterNet3 on a GPU (new, ADR-020) | `dfn_net.rs`, `dfn.rs`, `onnx.rs`, `kernels.hip::dfn_*`, `cpu.rs::dfn_*` | done | `tests/dfn.rs` (audio and estimate against the authors' library frame by frame, GPU against CPU, pieces of any size); a session in the window on the integrated GPU |
 | installer (new, ADR-018) | `installer/build-msi.ps1`, `installer/LEIA-ME.txt` | done | built (588 MB), installed and run from the installed folder: see ADR-018 |

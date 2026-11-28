@@ -24,6 +24,18 @@ Como usar
 - "Ouvir a saida" toca o resultado tambem no seu fone, com volume proprio,
   para voce ouvir o que os aplicativos recebem. Pode ser ligado e desligado
   com a sessao rodando. Use fones, nao caixas de som.
+- O programa fica na bandeja (o icone ao lado do relogio). Fechar a janela
+  nao desliga nada: a sessao continua. Clique no icone para abrir a janela
+  de novo; o botao direito tem Ligar/Desligar, Silenciar, Modelo e Sair.
+  So "Sair" encerra o programa e devolve o microfone.
+- Na aba "Opcoes": iniciar com o Windows, ligar automaticamente, reiniciar
+  a sessao se ela cair, atalhos de teclado, intensidade da remocao.
+- Se o fone ou o cabo ainda nao estiverem ligados, o programa espera por
+  eles e avisa ("Aguardando ..."); nao troca por outro microfone.
+- "Silenciar" manda silencio sem parar a sessao. "Desvio" manda o microfone
+  sem filtro, para comparar.
+- Se algo der errado com a janela oculta, o arquivo voice-isolate-gui.log
+  (botao "Abrir pasta de logs", na aba "Opcoes") diz o que aconteceu.
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz

@@ -1,6 +1,11 @@
 # Installs the package, then a copy of it that differs only in its product and
 # package codes (what a later build is to the installer), then the package
 # again, and checks after each step that every file of the stage is there.
+#
+# The two upgrades are made with the program open in the tray, as it is on a
+# machine where it stays running: the installer must find it, the program
+# must leave by itself when asked (without a reboot being asked for), and
+# every file must be the new one.
 param([string]$Msi)
 $ErrorActionPreference = "Stop"
 $work = Join-Path $env:USERPROFILE ".cache\vi-msi"
@@ -29,6 +34,19 @@ function Install([string]$path, [string]$log) {
     $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $path + '"'), '/qn', '/norestart', '/l*v', ('"' + (Join-Path $work $log) + '"')) -Wait -PassThru
     if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode) for $path" }
 }
+# The installed program, in the tray, with no session (it starts one only if
+# the person's own settings say "turn on when opened").
+function Open-InTray {
+    $p = Start-Process (Join-Path $dir "voice-isolate-gui.exe") -ArgumentList "--minimized" -PassThru
+    Start-Sleep -Seconds 4
+    if ($p.HasExited) { throw "the installed program did not stay running" }
+    return $p
+}
+function Closed([Diagnostics.Process]$p, [string]$label) {
+    $gone = $p.WaitForExit(3000)
+    "{0}: the program that was open left by itself: {1}" -f $label, $gone
+    if (-not $gone) { $p.Kill() }
+}
 
 Install $Msi "a1.log"
 Check "the package over what was installed"
@@ -49,8 +67,12 @@ $summary = $db.GetType().InvokeMember('SummaryInformation', $flags::GetProperty,
 foreach ($o in $view, $summary, $db, $installer) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($o) }
 [GC]::Collect(); [GC]::WaitForPendingFinalizers()
 
+$open = Open-InTray
 Install $copy "b.log"
-Check "another build over the package (an upgrade)"
+Closed $open "another build over the package"
+Check "another build over the package (an upgrade, the program open in the tray)"
+$open = Open-InTray
 Install $Msi "a2.log"
-Check "the package over that build (an upgrade)"
+Closed $open "the package over that build"
+Check "the package over that build (an upgrade, the program open in the tray)"
 Remove-Item -LiteralPath $copy -Force

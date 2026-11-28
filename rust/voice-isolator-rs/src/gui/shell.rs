@@ -203,6 +203,11 @@ impl Shell {
         win::hide_window(self.window);
     }
 
+    /// Whether the window is shown (not hidden to the tray).
+    pub fn window_shown(&self) -> bool {
+        self.visible.load(Ordering::Relaxed)
+    }
+
     /// Ends the tray's thread, which takes the icon away: the program is
     /// closing by its window.
     pub fn stop(&mut self) {
@@ -336,6 +341,10 @@ fn run(
         // to close: the same way out as "Sair"
         if voice_isolator::winmic::close_asked() {
             log::write("asked to close by Windows, an installer or a script");
+            quit.store(true, Ordering::Relaxed);
+        }
+        if instance.as_ref().is_some_and(|i| i.quit_asked()) {
+            log::write("asked to leave by another copy (--quit)");
             quit.store(true, Ordering::Relaxed);
         }
         // another copy of the program was started: it asked for the window
