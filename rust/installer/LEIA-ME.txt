@@ -1,0 +1,43 @@
+Voice Isolator (versao em Rust)
+===============================
+
+Isola a sua voz do ruido ao redor, em tempo real, e pode servir de microfone
+do Windows com supressao de ruido. Tambem limpa arquivos de audio.
+
+Como usar
+---------
+- Abra "Voice Isolator" no menu Iniciar (ou voice-isolate-gui.exe nesta pasta).
+- Escolha o modelo:
+    Voice Isolator   melhor qualidade; precisa de uma GPU AMD rapida.
+    DTLN             leve, 16 kHz; roda em qualquer processador, inclusive
+                     na GPU integrada.
+    DeepFilterNet3   leve, 48 kHz; roda so na CPU.
+- Marque "Usar como microfone do Windows" e clique em Iniciar. Os aplicativos
+  passam a gravar de "CABLE Output".
+- Na linha de comando: voice-isolate --help
+
+O que este instalador ja traz
+-----------------------------
+- Os dois programas (voice-isolate.exe e voice-isolate-gui.exe).
+- Os modelos, na pasta models: nada e baixado da internet.
+- As bibliotecas ROCm de codigo aberto que o modo GPU usa, na pasta rocm.
+- As licencas de tudo isso, na pasta licenses.
+
+O que precisa estar no computador
+---------------------------------
+- Windows 10 ou 11 de 64 bits.
+- Para usar GPU: uma placa AMD com o driver AMD Software (Adrenalin) atual.
+  O driver traz o runtime HIP (amdhip64) e o runtime do Visual C++.
+  Sem GPU AMD, use DTLN ou DeepFilterNet3 na CPU.
+- Para "Usar como microfone do Windows": o VB-CABLE (https://vb-audio.com/Cable/),
+  um driver de audio virtual de terceiros, com instalador e licenca proprios.
+  Ele nao vem neste pacote. Sem ele o programa ainda toca a voz limpa em
+  qualquer dispositivo de saida.
+
+Onde fica
+---------
+- Programa: %LOCALAPPDATA%\Programs\Voice Isolator (instalacao so para o
+  usuario atual, sem pedir permissao de administrador).
+- Configuracoes e cache: %LOCALAPPDATA%\voice-isolator-rs (nao e apagado ao
+  desinstalar).
+- Para remover: Configuracoes do Windows > Aplicativos > Voice Isolator.

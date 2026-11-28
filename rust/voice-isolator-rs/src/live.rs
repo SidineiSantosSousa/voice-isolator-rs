@@ -1,0 +1,1015 @@
+//! The live mode: a microphone goes in, the isolated voice comes out of a
+//! playback device as it is spoken, like a noise-suppression driver's panel
+//! (input device, output device, processor).
+//!
+//! The capture callback mixes its device's channels to mono and hands the
+//! samples to the processing loop, which resamples them to the model rate,
+//! pushes them through a streaming session and resamples the result to the
+//! output device's rate; the playback callback drains that.
+//!
+//! A block of the model costs about the same whatever it holds, so the loop
+//! chooses how much audio to process at a time from the load it measures:
+//! one frame (10 ms) when the processor is idle, up to the session's block
+//! (40 ms) when it is shared, for example with a game on the same GPU.
+//!
+//! The playback queue has a target depth: playback starts once a cushion is
+//! queued, and whatever a stall piles up beyond it is dropped at the moment
+//! playback restarts, so the delay does not grow with every hiccup. When the
+//! processor cannot keep up, the oldest input is dropped and the status says
+//! so. A device that stops (unplugged, reconfigured) ends the session with
+//! an error instead of leaving it running in silence.
+//!
+//! `as_microphone` (Windows) plays into a virtual audio cable and makes the
+//! cable's recording side the default microphone until the session ends;
+//! see `winmic.rs` for why a cable is needed.
+//!
+//! The session reports through `LiveEvent`s: the command line prints them
+//! and the window (`gui.rs`) shows them.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+use crate::engine::Engine;
+use crate::resample::StreamResampler;
+
+/// Input waiting beyond one chunk, the playback cushion and this is a stall:
+/// everything but the newest chunk is dropped.
+const STALL_SECONDS: f64 = 0.05;
+/// The playback cushion beyond one chunk of output: the jitter of a chunk's
+/// processing time and of the device callbacks.
+const CUSHION_SECONDS: f64 = 0.03;
+/// Queued playback beyond the cushion plus this is trimmed back to the
+/// cushion (the two devices' clocks drift). It exceeds one burst of output
+/// plus a device callback, so normal delivery never trims.
+const QUEUE_SLACK_SECONDS: f64 = 0.2;
+/// A capture device that delivers nothing for this long has stopped.
+const INPUT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often the chunk size is reconsidered, and the playback device checked.
+const ADAPT_EVERY: Duration = Duration::from_secs(2);
+/// Above this share of real time the chunk grows; it shrinks when half the
+/// chunk would still stay under `SHRINK_BELOW` twice over.
+const GROW_ABOVE: f64 = 0.75;
+const SHRINK_BELOW: f64 = 0.30;
+
+/// How a session trades processor use for delay. The model runs once per
+/// chunk, and most of a run's cost does not depend on the chunk's length:
+/// 10 ms chunks keep a GPU about three times as busy as 40 ms ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GpuUse {
+    /// The smallest chunk the load allows, down to 10 ms: least delay.
+    Responsive,
+    /// Chunks of 40 ms.
+    #[default]
+    Balanced,
+    /// Chunks of 80 ms: least processor use, most delay.
+    Economy,
+}
+
+impl GpuUse {
+    pub const ALL: [GpuUse; 3] = [GpuUse::Responsive, GpuUse::Balanced, GpuUse::Economy];
+
+    /// The chunk never goes below this much audio.
+    pub fn min_chunk_ms(self) -> f64 {
+        match self {
+            GpuUse::Responsive => 10.0,
+            GpuUse::Balanced => 40.0,
+            GpuUse::Economy => 80.0,
+        }
+    }
+
+    /// The `block_frames` (of 10 ms) the Voice Isolator must be loaded with
+    /// for these chunks.
+    pub fn block_frames(self) -> usize {
+        ((self.min_chunk_ms() / 10.0) as usize).max(4)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GpuUse::Responsive => "responsive",
+            GpuUse::Balanced => "balanced",
+            GpuUse::Economy => "economy",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<GpuUse> {
+        GpuUse::ALL.into_iter().find(|g| g.name() == name)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveOptions {
+    /// Input device: None or "default", an index of the listing, or part of a name.
+    pub input: Option<String>,
+    /// Output device, likewise; required unless `as_microphone`.
+    pub output: Option<String>,
+    /// Play into a virtual cable and make it the default Windows microphone.
+    pub as_microphone: bool,
+    /// Stop after this many seconds (None: until the stop flag is set).
+    pub seconds: Option<f64>,
+    /// Audio processed at a time, in ms (None: chosen from the measured load,
+    /// never below what `gpu_use` asks for).
+    pub chunk_ms: Option<f64>,
+    pub gpu_use: GpuUse,
+    /// How often a `LiveEvent::Status` is reported.
+    pub status_every: Duration,
+    /// Feed this audio file, looped and at the pace of real time, instead of
+    /// a microphone: a way to try a set-up without speaking.
+    pub input_file: Option<String>,
+}
+
+impl Default for LiveOptions {
+    fn default() -> Self {
+        LiveOptions {
+            input: None,
+            output: None,
+            as_microphone: false,
+            seconds: None,
+            chunk_ms: None,
+            gpu_use: GpuUse::default(),
+            status_every: Duration::from_secs(5),
+            input_file: None,
+        }
+    }
+}
+
+/// What a session runs on, reported once it has opened its devices.
+#[derive(Clone, Debug)]
+pub struct LiveInfo {
+    pub input: String,
+    pub input_rate: usize,
+    pub input_channels: usize,
+    pub output: String,
+    pub output_rate: usize,
+    pub output_channels: usize,
+    pub processor: String,
+    /// The window plus the look-ahead; device buffers and the chunk add to it.
+    pub algorithmic_latency_ms: f64,
+    /// The recording endpoint made the default microphone, if any.
+    pub microphone: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Ok,
+    /// The processor stalled at times: gaps or trimmed output.
+    Uneven,
+    /// Input was dropped: the processor is slower than real time.
+    TooSlow,
+}
+
+/// The session's state over the last reporting interval.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveStatus {
+    /// Processing time over audio time: above 1 is slower than real time.
+    pub load: f64,
+    pub queue_ms: f64,
+    pub chunk_ms: f64,
+    pub gaps: usize,
+    pub dropped_input_s: f64,
+    pub dropped_output_s: f64,
+    pub input_peak: f32,
+    pub output_peak: f32,
+    pub verdict: Verdict,
+}
+
+pub enum LiveEvent {
+    Started(LiveInfo),
+    Status(LiveStatus),
+}
+
+fn names(devices: &[cpal::Device]) -> Vec<String> {
+    devices
+        .iter()
+        .map(|d| d.name().unwrap_or_else(|_| "?".into()))
+        .collect()
+}
+
+/// The audio devices as the options name them.
+#[derive(Clone, Debug, Default)]
+pub struct AudioDevices {
+    pub inputs: Vec<String>,
+    pub default_input: Option<String>,
+    pub outputs: Vec<String>,
+    pub default_output: Option<String>,
+    /// (playback side, recording side, whether it is a plain cable) of each
+    /// virtual cable `as_microphone` can use.
+    pub cables: Vec<(String, String, bool)>,
+}
+
+pub fn audio_devices() -> Result<AudioDevices> {
+    let host = cpal::default_host();
+    #[cfg(windows)]
+    let cables = crate::winmic::cables()
+        .map(|c| {
+            c.into_iter()
+                .map(|c| (c.render.name, c.capture.name, c.passthrough))
+                .collect()
+        })
+        .unwrap_or_default();
+    #[cfg(not(windows))]
+    let cables = vec![];
+    Ok(AudioDevices {
+        inputs: names(&host.input_devices()?.collect::<Vec<_>>()),
+        default_input: host.default_input_device().and_then(|d| d.name().ok()),
+        outputs: names(&host.output_devices()?.collect::<Vec<_>>()),
+        default_output: host.default_output_device().and_then(|d| d.name().ok()),
+        cables,
+    })
+}
+
+/// Prints the audio devices, numbered as `--input-device`/`--output-device` take them.
+pub fn list_audio_devices() -> Result<()> {
+    let d = audio_devices()?;
+    println!("input devices:");
+    for (i, n) in d.inputs.iter().enumerate() {
+        println!(
+            "  {i}: {n}{}",
+            if Some(n) == d.default_input.as_ref() {
+                " (default)"
+            } else {
+                ""
+            }
+        );
+    }
+    println!("output devices:");
+    for (i, n) in d.outputs.iter().enumerate() {
+        println!(
+            "  {i}: {n}{}",
+            if Some(n) == d.default_output.as_ref() {
+                " (default)"
+            } else {
+                ""
+            }
+        );
+    }
+    if cfg!(windows) {
+        if d.cables.is_empty() {
+            println!("virtual cables: none (--as-microphone needs one, for example VB-CABLE)");
+        } else {
+            println!("virtual cables (--as-microphone):");
+            for (render, capture, plain) in &d.cables {
+                let kind = if *plain {
+                    ""
+                } else {
+                    " (a mixer: only with --output-device)"
+                };
+                println!("  play into \"{render}\", recorded as \"{capture}\"{kind}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a device spec names: nothing or "default", an index, or part of a name.
+enum Spec {
+    Default,
+    Index(usize),
+    Name(String),
+}
+
+fn parse_spec(spec: Option<&str>) -> Spec {
+    let spec = spec.unwrap_or("default").trim();
+    if spec.is_empty() || spec.eq_ignore_ascii_case("default") {
+        Spec::Default
+    } else if let Ok(i) = spec.parse::<usize>() {
+        Spec::Index(i)
+    } else {
+        Spec::Name(spec.to_lowercase())
+    }
+}
+
+/// The position of the name `wanted` (lower case) names: an exact match
+/// first, else the first that contains it.
+fn find_name(listed: &[String], wanted: &str) -> Option<usize> {
+    listed
+        .iter()
+        .position(|n| n.to_lowercase() == wanted)
+        .or_else(|| {
+            listed
+                .iter()
+                .position(|n| n.to_lowercase().contains(wanted))
+        })
+}
+
+/// Picks a device by "default", index or (case-insensitive) part of its name.
+fn pick(
+    devices: Vec<cpal::Device>,
+    default: Option<cpal::Device>,
+    spec: Option<&str>,
+    kind: &str,
+) -> Result<cpal::Device> {
+    let listed = names(&devices);
+    let index = match parse_spec(spec) {
+        Spec::Default => {
+            return default.ok_or_else(|| anyhow!("there is no default {kind} device"))
+        }
+        Spec::Index(i) if i < listed.len() => i,
+        Spec::Index(i) => bail!("{kind} device {i} does not exist ({} found)", listed.len()),
+        Spec::Name(wanted) => match find_name(&listed, &wanted) {
+            Some(i) => i,
+            None => bail!(
+                "no {kind} device matches {wanted:?}; found: {}",
+                listed.join("; ")
+            ),
+        },
+    };
+    Ok(devices.into_iter().nth(index).unwrap())
+}
+
+/// The cable `--as-microphone` plays into: the one `--output-device` names
+/// (by index of the output listing or by name), else the only pass-through
+/// cable installed.
+#[cfg(windows)]
+fn choose_cable(
+    cables: &[crate::winmic::Cable],
+    output: Option<&str>,
+    outputs: &[String],
+) -> Result<crate::winmic::Cable> {
+    const NEED: &str = "Windows only lets a driver create a microphone: install a virtual audio cable (for example VB-CABLE, https://vb-audio.com/Cable/), then run this again. Without one, --output-device plays the isolated voice on any playback device.";
+    let render: Vec<String> = cables.iter().map(|c| c.render.name.clone()).collect();
+    match parse_spec(output) {
+        Spec::Index(i) => {
+            let Some(name) = outputs.get(i) else { bail!("output device {i} does not exist ({} found)", outputs.len()) };
+            match cables.iter().find(|c| &c.render.name == name) {
+                Some(c) => Ok(c.clone()),
+                None => bail!("output device {i} ({name}) is not a virtual cable's playback side. {NEED}"),
+            }
+        }
+        Spec::Name(wanted) => match find_name(&render, &wanted) {
+            Some(i) => Ok(cables[i].clone()),
+            None => bail!("--as-microphone needs a virtual audio cable, and none matches --output-device. {NEED}"),
+        },
+        Spec::Default => {
+            let plain: Vec<&crate::winmic::Cable> = cables.iter().filter(|c| c.passthrough).collect();
+            match plain.as_slice() {
+                [only] => Ok((*only).clone()),
+                [] if cables.is_empty() => bail!("--as-microphone needs a virtual audio cable, and none is installed. {NEED}"),
+                [] => bail!(
+                    "--as-microphone found only a mixer's endpoints ({}), which are not a plain cable: name one with --output-device to use it anyway, or install VB-CABLE.",
+                    render.join("; ")
+                ),
+                several => match several.iter().find(|c| c.render.name.to_lowercase().starts_with("cable input")) {
+                    Some(c) => Ok((*c).clone()),
+                    None => bail!("several virtual cables are installed ({}): choose one with --output-device.", render.join("; ")),
+                },
+            }
+        }
+    }
+}
+
+struct Playback {
+    queue: VecDeque<f32>,
+    primed: bool,
+}
+
+/// Fills one playback buffer of `channels` interleaved channels from the queue.
+fn fill<T: Copy>(
+    out: &mut [T],
+    channels: usize,
+    shared: &Mutex<Playback>,
+    prebuffer: &AtomicUsize,
+    underruns: &AtomicUsize,
+    callbacks: &AtomicUsize,
+    convert: impl Fn(f32) -> T,
+) {
+    callbacks.fetch_add(1, Ordering::Relaxed);
+    let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if !p.primed && p.queue.len() >= prebuffer.load(Ordering::Relaxed) {
+        p.primed = true;
+    }
+    for frame in out.chunks_mut(channels) {
+        let sample = if p.primed {
+            match p.queue.pop_front() {
+                Some(s) => s,
+                None => {
+                    p.primed = false;
+                    underruns.fetch_add(1, Ordering::Relaxed);
+                    0.0
+                }
+            }
+        } else {
+            0.0
+        };
+        frame.iter_mut().for_each(|v| *v = convert(sample));
+    }
+}
+
+/// Queues new output, keeping the queue near its target depth. Returns the
+/// samples dropped to do so.
+fn enqueue(p: &mut Playback, samples: Vec<f32>, prebuffer: usize, slack: usize) -> usize {
+    p.queue.extend(samples);
+    let len = p.queue.len();
+    // Playback is silent (not started, or it ran dry during a stall): what
+    // piled up beyond the cushion would stay as delay for good, so only the
+    // newest cushion is kept. Otherwise trim only past the high-water mark.
+    let limit = if p.primed {
+        prebuffer + slack
+    } else {
+        prebuffer + slack / 4
+    };
+    if len > limit {
+        let extra = len - prebuffer;
+        p.queue.drain(..extra);
+        return extra;
+    }
+    0
+}
+
+/// The chunk, in frames, to go on with after an interval at `load`: it
+/// doubles when the processor is close to falling behind (or did), and
+/// halves when half the chunk would still leave room.
+fn adapt(frames: usize, min_frames: usize, max_frames: usize, load: f64, dropped: bool) -> usize {
+    if (dropped || load > GROW_ABOVE) && frames < max_frames {
+        (frames * 2).min(max_frames)
+    } else if !dropped && load < SHRINK_BELOW && frames / 2 >= min_frames.max(1) {
+        frames / 2
+    } else {
+        frames
+    }
+}
+
+/// The input to drop before the next step: when more is waiting than
+/// `room` (one chunk plus what the playback cushion absorbs), everything
+/// but the newest chunk.
+fn stall_excess(pending: usize, chunk: usize, room: usize) -> usize {
+    if pending > room {
+        pending - chunk
+    } else {
+        0
+    }
+}
+
+/// Dropped input with the processor near or past real time is "too slow";
+/// dropped input after a single stall, a gap or trimmed output is "uneven".
+fn verdict(load: f64, dropped_input: bool, uneven: bool) -> Verdict {
+    if dropped_input && load >= 0.95 {
+        Verdict::TooSlow
+    } else if dropped_input || uneven {
+        Verdict::Uneven
+    } else {
+        Verdict::Ok
+    }
+}
+
+fn mono<T: Copy>(data: &[T], channels: usize, convert: impl Fn(T) -> f32) -> Vec<f32> {
+    data.chunks(channels)
+        .map(|f| f.iter().map(|&v| convert(v)).sum::<f32>() / channels as f32)
+        .collect()
+}
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |m, v| m.max(v.abs()))
+}
+
+/// Runs the live session until `stop` is set or `opts.seconds` pass,
+/// reporting through `on_event`.
+pub fn run(
+    engine: &Engine,
+    opts: &LiveOptions,
+    stop: Arc<AtomicBool>,
+    on_event: &mut dyn FnMut(LiveEvent),
+) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    // a run that was killed while it held the default microphone left it switched
+    #[cfg(windows)]
+    if crate::winmic::recover() {
+        eprintln!("restored the default microphone a previous session left switched");
+    }
+    let host = cpal::default_host();
+    // the audio comes from a microphone or, to try a set-up, from a file
+    let mut file = match &opts.input_file {
+        Some(path) => {
+            let (samples, rate) = crate::audio::load_audio(path)?;
+            if samples.is_empty() {
+                bail!("{path} holds no audio");
+            }
+            Some((samples, rate))
+        }
+        None => None,
+    };
+    let input = match file {
+        Some(_) => None,
+        None => Some(pick(
+            host.input_devices()?.collect(),
+            host.default_input_device(),
+            opts.input.as_deref(),
+            "input",
+        )?),
+    };
+    let input_name = match (&opts.input_file, &input) {
+        (Some(path), _) => format!("{path} (file, looped)"),
+        (None, Some(device)) => device.name().unwrap_or_default(),
+        (None, None) => String::new(),
+    };
+    let outputs: Vec<cpal::Device> = host.output_devices()?.collect();
+    let output_names = names(&outputs);
+
+    #[cfg(windows)]
+    let cable = if opts.as_microphone {
+        let c = choose_cable(
+            &crate::winmic::cables()?,
+            opts.output.as_deref(),
+            &output_names,
+        )?;
+        if input_name == c.capture.name {
+            bail!("the input device is the virtual cable itself ({input_name}): choose your real microphone as the input device.");
+        }
+        if output_names.iter().filter(|n| **n == c.render.name).count() > 1 {
+            bail!("two playback devices are named \"{}\": rename one in the Sound settings so the cable can be told apart.", c.render.name);
+        }
+        Some(c)
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    if opts.as_microphone {
+        bail!("--as-microphone is implemented on Windows only; elsewhere create a virtual sink (PipeWire or PulseAudio null sink) and pass it as --output-device.");
+    }
+    #[cfg(windows)]
+    let output_spec = cable
+        .as_ref()
+        .map(|c| c.render.name.clone())
+        .or_else(|| opts.output.clone());
+    #[cfg(not(windows))]
+    let output_spec = opts.output.clone();
+    let Some(output_spec) = output_spec else {
+        bail!("the live mode needs an output device (a name, an index or \"default\") or --as-microphone");
+    };
+    let output = pick(
+        outputs,
+        host.default_output_device(),
+        Some(&output_spec),
+        "output",
+    )?;
+    let output_name = output.name().unwrap_or_default();
+
+    let in_config = match &input {
+        Some(device) => Some(
+            device
+                .default_input_config()
+                .context("the input device offers no capture format")?,
+        ),
+        None => None,
+    };
+    let out_config = output
+        .default_output_config()
+        .context("the output device offers no playback format")?;
+    let (in_rate, in_channels) = match (&in_config, &file) {
+        (Some(c), _) => (c.sample_rate().0 as usize, c.channels() as usize),
+        (None, Some((_, rate))) => (*rate, 1),
+        (None, None) => bail!("the live mode has no input"),
+    };
+    let (out_rate, out_channels) = (
+        out_config.sample_rate().0 as usize,
+        out_config.channels() as usize,
+    );
+    let model_rate = engine.sample_rate();
+    let hop = engine.frame_samples();
+
+    // how much audio is processed at a time, in frames of the model
+    let max_frames = engine.max_chunk_frames().max(1);
+    let frame_ms = 1000.0 * hop as f64 / model_rate as f64;
+    let pinned = opts
+        .chunk_ms
+        .map(|ms| ((ms / frame_ms).round() as usize).clamp(1, max_frames));
+    let min_frames =
+        ((opts.gpu_use.min_chunk_ms() / frame_ms).round() as usize).clamp(1, max_frames);
+    let mut chunk_frames = pinned.unwrap_or(2.clamp(min_frames, max_frames));
+    let chunk_input = |frames: usize| (frames * hop * in_rate).div_ceil(model_rate);
+    let cushion = |frames: usize| {
+        ((frames as f64 * frame_ms / 1000.0 + CUSHION_SECONDS) * out_rate as f64) as usize
+    };
+
+    // a stream that dies reports here, and the loop ends the session
+    let failed: Arc<Mutex<Option<String>>> = Arc::default();
+    let on_error = |which: &'static str| {
+        let failed = failed.clone();
+        move |e: cpal::StreamError| {
+            *failed.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(format!("the {which} device stopped: {e}"));
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Vec<f32>>();
+    let mut file_feed = None;
+    let capture: Option<cpal::Stream> = if let (Some(input), Some(in_config)) = (&input, &in_config)
+    {
+        let config = in_config.config();
+        let stream = match in_config.sample_format() {
+            cpal::SampleFormat::F32 => input.build_input_stream(
+                &config,
+                move |d: &[f32], _: &cpal::InputCallbackInfo| {
+                    let _ = tx.send(mono(d, in_channels, |v| v));
+                },
+                on_error("input"),
+                None,
+            ),
+            cpal::SampleFormat::I16 => input.build_input_stream(
+                &config,
+                move |d: &[i16], _: &cpal::InputCallbackInfo| {
+                    let _ = tx.send(mono(d, in_channels, |v| v as f32 / 32768.0));
+                },
+                on_error("input"),
+                None,
+            ),
+            cpal::SampleFormat::U16 => input.build_input_stream(
+                &config,
+                move |d: &[u16], _: &cpal::InputCallbackInfo| {
+                    let _ = tx.send(mono(d, in_channels, |v| (v as f32 - 32768.0) / 32768.0));
+                },
+                on_error("input"),
+                None,
+            ),
+            other => bail!("the input device's sample format {other:?} is not supported"),
+        }
+        .with_context(|| format!("opening the input device {input_name}"))?;
+        Some(stream)
+    } else {
+        file_feed = Some(tx);
+        None
+    };
+
+    let shared = Arc::new(Mutex::new(Playback {
+        queue: VecDeque::new(),
+        primed: false,
+    }));
+    let underruns = Arc::new(AtomicUsize::new(0));
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let prebuffer = Arc::new(AtomicUsize::new(cushion(chunk_frames)));
+    let slack = (QUEUE_SLACK_SECONDS * out_rate as f64) as usize;
+    let playback = {
+        let config = out_config.config();
+        let (s, u, c, p) = (
+            shared.clone(),
+            underruns.clone(),
+            callbacks.clone(),
+            prebuffer.clone(),
+        );
+        match out_config.sample_format() {
+            cpal::SampleFormat::F32 => output.build_output_stream(
+                &config,
+                move |d: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    fill(d, out_channels, &s, &p, &u, &c, |v| v)
+                },
+                on_error("output"),
+                None,
+            ),
+            cpal::SampleFormat::I16 => output.build_output_stream(
+                &config,
+                move |d: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                    fill(d, out_channels, &s, &p, &u, &c, |v| {
+                        (v.clamp(-1.0, 1.0) * 32767.0) as i16
+                    })
+                },
+                on_error("output"),
+                None,
+            ),
+            cpal::SampleFormat::U16 => output.build_output_stream(
+                &config,
+                move |d: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                    fill(d, out_channels, &s, &p, &u, &c, |v| {
+                        ((v.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
+                    })
+                },
+                on_error("output"),
+                None,
+            ),
+            other => bail!("the output device's sample format {other:?} is not supported"),
+        }
+        .with_context(|| format!("opening the output device {output_name}"))?
+    };
+
+    // the first blocks of a session pay for allocations and kernel start-up:
+    // spend that before any audio is waiting
+    engine.warm_up()?;
+    let mut session = engine.stream()?;
+    let mut to_model = StreamResampler::new(in_rate, model_rate);
+    let mut to_device = StreamResampler::new(model_rate, out_rate);
+    // a stop requested during start-up ends here: the devices close without
+    // the default microphone ever having been switched
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+
+    // the default microphone changes only once both devices opened, and is
+    // put back when this guard drops, however the session ends
+    #[cfg(windows)]
+    let _microphone = match &cable {
+        Some(c) => Some(crate::winmic::DefaultMicrophone::switch_to(&c.capture)?),
+        None => None,
+    };
+    #[cfg(windows)]
+    let microphone = cable.as_ref().map(|c| c.capture.name.clone());
+    #[cfg(not(windows))]
+    let microphone = None;
+
+    let feeding = Arc::new(AtomicBool::new(true));
+    match (&capture, file.take(), file_feed.take()) {
+        (Some(stream), _, _) => stream.play()?,
+        (None, Some((samples, rate)), Some(feed)) => {
+            // the file, looped, 10 ms at a time at the pace of real time
+            let feeding = feeding.clone();
+            std::thread::spawn(move || {
+                let step = (rate / 100).max(1);
+                let begun = Instant::now();
+                let (mut at, mut sent) = (0usize, 0usize);
+                while feeding.load(Ordering::Relaxed) {
+                    let due = sent as f64 / rate as f64 - begun.elapsed().as_secs_f64();
+                    if due > 0.0 {
+                        std::thread::sleep(Duration::from_secs_f64(due));
+                    }
+                    let chunk: Vec<f32> = (0..step)
+                        .map(|i| samples[(at + i) % samples.len()])
+                        .collect();
+                    at = (at + step) % samples.len();
+                    sent += step;
+                    if feed.send(chunk).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        _ => bail!("the live mode has no input"),
+    }
+    playback.play()?;
+    on_event(LiveEvent::Started(LiveInfo {
+        input: input_name,
+        input_rate: in_rate,
+        input_channels: in_channels,
+        output: output_name,
+        output_rate: out_rate,
+        output_channels: out_channels,
+        processor: engine.processor(),
+        algorithmic_latency_ms: 1000.0 * session.latency_samples() as f64 / model_rate as f64,
+        microphone,
+    }));
+
+    let started = Instant::now();
+    // how much more than one chunk may wait before it counts as a stall
+    let stall_room = |frames: usize| {
+        2 * chunk_input(frames) + ((CUSHION_SECONDS + STALL_SECONDS) * in_rate as f64) as usize
+    };
+    let mut pending: Vec<f32> = vec![];
+    // totals of the reporting interval, and of the adaptation interval
+    let (mut busy, mut heard, mut dropped_in, mut dropped_out, mut gaps) =
+        (Duration::ZERO, 0usize, 0usize, 0usize, 0usize);
+    let (mut in_peak, mut out_peak) = (0f32, 0f32);
+    let (mut busy_a, mut heard_a, mut dropped_a) = (Duration::ZERO, 0usize, false);
+    let mut last_report = Instant::now();
+    let mut last_adapt = Instant::now();
+    let mut last_input = Instant::now();
+    let mut last_callbacks = 0;
+    while !stop.load(Ordering::Relaxed)
+        && opts
+            .seconds
+            .is_none_or(|s| started.elapsed().as_secs_f64() < s)
+    {
+        if let Some(message) = failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            bail!(message);
+        }
+        // wait for audio only while there is not a chunk to work on
+        if pending.len() < chunk_input(chunk_frames) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => {
+                    pending.extend(c);
+                    last_input = Instant::now();
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if last_input.elapsed() > INPUT_TIMEOUT {
+                        bail!(
+                            "the input device delivered no audio for {} s",
+                            INPUT_TIMEOUT.as_secs()
+                        );
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("the input device stopped delivering audio")
+                }
+            }
+        }
+        while let Ok(more) = rx.try_recv() {
+            pending.extend(more);
+            last_input = Instant::now();
+        }
+        if pending.len() >= chunk_input(chunk_frames) {
+            // after a stall, or when the processor is too slow, the oldest
+            // input goes: the delay is back to normal at once, and no time is
+            // spent on audio that would arrive too late to be played
+            let excess = stall_excess(
+                pending.len(),
+                chunk_input(chunk_frames),
+                stall_room(chunk_frames),
+            );
+            if excess > 0 {
+                pending.drain(..excess);
+                dropped_in += excess;
+                dropped_a = true;
+            }
+            // at most one block of the model per step, so that a step never
+            // takes much longer than a block and the output arrives evenly
+            let take = pending.len().min(chunk_input(max_frames));
+            let chunk: Vec<f32> = pending.drain(..take).collect();
+            let t = Instant::now();
+            let at_model = to_model.push(&chunk);
+            let voice = session.push_mono(&at_model)?;
+            let at_device = to_device.push(&voice);
+            let spent = t.elapsed();
+            busy += spent;
+            busy_a += spent;
+            heard += chunk.len();
+            heard_a += chunk.len();
+            in_peak = in_peak.max(peak(&chunk));
+            out_peak = out_peak.max(peak(&at_device));
+            let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
+            dropped_out += enqueue(&mut p, at_device, prebuffer.load(Ordering::Relaxed), slack);
+        }
+        if last_adapt.elapsed() >= ADAPT_EVERY {
+            let played = callbacks.load(Ordering::Relaxed);
+            if played == last_callbacks {
+                bail!("the output device stopped asking for audio");
+            }
+            last_callbacks = played;
+            if pinned.is_none() && heard_a > 0 {
+                let load = busy_a.as_secs_f64() / (heard_a as f64 / in_rate as f64);
+                let next = adapt(chunk_frames, min_frames, max_frames, load, dropped_a);
+                if next != chunk_frames {
+                    chunk_frames = next;
+                    prebuffer.store(cushion(next), Ordering::Relaxed);
+                }
+            }
+            (busy_a, heard_a, dropped_a) = (Duration::ZERO, 0, false);
+            last_adapt = Instant::now();
+        }
+        if last_report.elapsed() >= opts.status_every {
+            gaps += underruns.swap(0, Ordering::Relaxed);
+            let audio = heard as f64 / in_rate as f64;
+            let load = if audio > 0.0 {
+                busy.as_secs_f64() / audio
+            } else {
+                0.0
+            };
+            let depth = shared.lock().unwrap_or_else(|e| e.into_inner()).queue.len();
+            on_event(LiveEvent::Status(LiveStatus {
+                load,
+                queue_ms: 1000.0 * depth as f64 / out_rate as f64,
+                chunk_ms: chunk_frames as f64 * frame_ms,
+                gaps,
+                dropped_input_s: dropped_in as f64 / in_rate as f64,
+                dropped_output_s: dropped_out as f64 / out_rate as f64,
+                input_peak: in_peak,
+                output_peak: out_peak,
+                verdict: verdict(load, dropped_in > 0, gaps > 0 || dropped_out > 0),
+            }));
+            (busy, heard, dropped_in, dropped_out, gaps) = (Duration::ZERO, 0, 0, 0, 0);
+            (in_peak, out_peak) = (0.0, 0.0);
+            last_report = Instant::now();
+        }
+    }
+    feeding.store(false, Ordering::Relaxed);
+    drop(capture);
+    drop(playback);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playback(queued: usize, primed: bool) -> Playback {
+        Playback {
+            queue: std::iter::repeat_n(0.0, queued).collect(),
+            primed,
+        }
+    }
+
+    #[test]
+    fn a_stall_does_not_become_permanent_delay() {
+        // playback ran dry during a 300 ms stall, then 300 ms arrive at once
+        let (prebuffer, slack) = (1920, 9600);
+        let mut p = playback(0, false);
+        let dropped = enqueue(&mut p, vec![0.0; 14400], prebuffer, slack);
+        assert_eq!(p.queue.len(), prebuffer);
+        assert_eq!(dropped, 14400 - prebuffer);
+    }
+
+    #[test]
+    fn steady_delivery_is_never_trimmed() {
+        let (prebuffer, slack) = (1920, 9600);
+        let mut p = playback(prebuffer, true);
+        assert_eq!(enqueue(&mut p, vec![0.0; 1920], prebuffer, slack), 0);
+        assert_eq!(p.queue.len(), 2 * prebuffer);
+        // drift past the high-water mark is trimmed back to the cushion
+        let mut p = playback(prebuffer + slack, true);
+        assert!(enqueue(&mut p, vec![0.0; 480], prebuffer, slack) > 0);
+        assert_eq!(p.queue.len(), prebuffer);
+    }
+
+    #[test]
+    fn a_stall_drops_old_input_and_overload_is_named() {
+        // 20 ms chunks at 48 kHz: one chunk is 960 samples, the room 2 * 960 + 80 ms
+        let (chunk, room) = (960, 2 * 960 + 3840);
+        assert_eq!(stall_excess(960, chunk, room), 0);
+        assert_eq!(stall_excess(room, chunk, room), 0);
+        // 300 ms piled up during a stall: all but the newest chunk goes
+        assert_eq!(stall_excess(14400, chunk, room), 14400 - 960);
+        // one stall at a low load is "uneven"; dropping at full load is "too slow"
+        assert_eq!(verdict(0.5, true, false), Verdict::Uneven);
+        assert_eq!(verdict(1.1, true, false), Verdict::TooSlow);
+        assert_eq!(verdict(0.5, false, true), Verdict::Uneven);
+        assert_eq!(verdict(0.5, false, false), Verdict::Ok);
+    }
+
+    #[test]
+    fn the_chunk_follows_the_load() {
+        // an idle processor: 20 ms chunks at 25% go down to 10 ms (about 50%), and stay
+        assert_eq!(adapt(2, 1, 4, 0.25, false), 1);
+        assert_eq!(adapt(1, 1, 4, 0.50, false), 1);
+        // a shared processor: 10 ms chunks at 90% go up, 20 ms at 50% stay
+        assert_eq!(adapt(1, 1, 4, 0.90, false), 2);
+        assert_eq!(adapt(2, 1, 4, 0.50, false), 2);
+        // dropped input grows the chunk whatever the average says, up to the block
+        assert_eq!(adapt(2, 1, 4, 0.40, true), 4);
+        assert_eq!(adapt(4, 1, 4, 1.50, true), 4);
+        assert_eq!(adapt(4, 1, 4, 0.20, true), 4);
+        assert_eq!(adapt(4, 1, 4, 0.20, false), 2);
+        // a floor on the chunk (less processor use) holds at any load, and still grows
+        assert_eq!(adapt(4, 4, 8, 0.05, false), 4);
+        assert_eq!(adapt(8, 4, 8, 0.05, false), 4);
+        assert_eq!(adapt(4, 4, 8, 0.90, false), 8);
+        assert_eq!(adapt(8, 8, 8, 0.05, false), 8);
+        assert_eq!(GpuUse::parse("economy"), Some(GpuUse::Economy));
+        assert_eq!(GpuUse::parse("fast"), None);
+        assert!(GpuUse::ALL
+            .iter()
+            .all(|g| g.block_frames() as f64 * 10.0 >= g.min_chunk_ms()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cable_choice_follows_the_output_spec() {
+        use crate::winmic::{Cable, Endpoint};
+        let ep = |n: &str| Endpoint {
+            id: n.into(),
+            name: n.into(),
+        };
+        let cable = |r: &str, c: &str, passthrough| Cable {
+            render: ep(r),
+            capture: ep(c),
+            passthrough,
+        };
+        let vb = cable(
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            true,
+        );
+        let vm = cable(
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            false,
+        );
+        let outputs = vec![
+            "Speakers".to_string(),
+            vm.render.name.clone(),
+            vb.render.name.clone(),
+        ];
+        let both = [vm.clone(), vb.clone()];
+        // no spec: the plain cable, never the mixer that enumerates first
+        assert_eq!(
+            choose_cable(&both, None, &outputs).unwrap().render.name,
+            vb.render.name
+        );
+        assert_eq!(
+            choose_cable(&both, Some("default"), &outputs)
+                .unwrap()
+                .render
+                .name,
+            vb.render.name
+        );
+        // by index of the output listing, and by name (the mixer only when named)
+        assert_eq!(
+            choose_cable(&both, Some("2"), &outputs)
+                .unwrap()
+                .render
+                .name,
+            vb.render.name
+        );
+        assert!(choose_cable(&both, Some("0"), &outputs).is_err());
+        assert_eq!(
+            choose_cable(&both, Some("voicemeeter"), &outputs)
+                .unwrap()
+                .render
+                .name,
+            vm.render.name
+        );
+        assert!(choose_cable(&[vm], None, &outputs).is_err());
+        assert!(choose_cable(&[], None, &outputs).is_err());
+    }
+}

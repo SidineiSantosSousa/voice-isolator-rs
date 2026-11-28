@@ -1,0 +1,152 @@
+# voice-isolator-rs
+
+Rust port of the Inworld Voice Isolator (`src/inworld/voice_isolation/`): 48 kHz voice isolation, offline or
+streaming, on the CPU or an AMD GPU through ROCm/HIP. It loads the same released weights
+(`inworld/voice-isolator` on Hugging Face) and matches the repository's golden fixtures within 4e-7.
+
+## Build
+
+```sh
+# deep checkouts on Windows: keep build paths under MAX_PATH
+export CARGO_TARGET_DIR=~/.cache/vi-rs-target
+cargo build --release
+```
+
+No GPU SDK is needed to build. On Windows without Visual Studio, use the GNU toolchain
+(`rustup default stable-x86_64-pc-windows-gnu`).
+
+## Installer
+
+`../installer/build-msi.ps1` builds `VoiceIsolator-<version>-x64.msi` from a release build: the two programs, the
+models, the ROCm libraries the GPU backend loads and the licences, with nothing to download afterwards. It installs
+for the current user (`%LOCALAPPDATA%\Programs\Voice Isolator`, a Start menu shortcut, the folder on PATH). The AMD
+graphics driver and VB-CABLE are not in it. See ADR-018 in [`../DECISIONS.md`](../DECISIONS.md).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File ..\installer\build-msi.ps1
+```
+
+## ROCm / HIP
+
+Install the AMD HIP SDK (Windows) or ROCm (Linux). At run time the binary loads `amdhip64`, `hiprtc` and
+`hipblas` from `HIP_PATH`, `C:\Program Files\AMD\ROCm\<version>\bin` or `/opt/rocm*/lib`, compiles its
+kernels for the GPU in use, and falls back to the CPU when they are missing. Verified on an AMD Radeon RX 7900 XT
+with the HIP SDK 7.2 on Windows: an 11 s clip takes 1.2 s offline, and the realtime model needs 16% to 45% of
+real time depending on how small the pieces are (see `../MAP.md`).
+
+```sh
+voice-isolate --list-devices          # cpu, rocm:0 (AMD Radeon RX 7900 XT), rocm:1, and the audio devices
+VOICE_ISOLATOR_HIP_ARCH=gfx1100 ...   # only if hiprtc cannot infer the target
+VOICE_ISOLATOR_LEVERS=-kernel_cache ...   # compile the kernels again instead of using the kept copy
+VOICE_ISOLATOR_TIMING=1 ...   # print where the start-up time goes
+```
+
+## Use
+
+```sh
+voice-isolate sample_14.wav sample_14_clean.wav                 # voice + sample_14_clean_background.wav
+voice-isolate in.wav out.wav --mode streaming --lookahead 2     # the realtime model
+voice-isolate in_dir/ out_dir/ --device rocm --num-shards 2 --shard 0
+```
+
+### Live microphone
+
+`--live-engine` ("Modelo" in the window) chooses the model of a live session:
+
+| Engine | What it is | Runs on | Load in a live session |
+| --- | --- | --- | --- |
+| `voice-isolator` (default) | this project's model: 48 kHz, isolates the voice from noise, music and other voices | a fast GPU | 23 to 26 % of an RX 7900 XT |
+| `dtln` | DTLN, a light noise suppressor: 16 kHz (the voice up to 8 kHz) | any processor, an integrated GPU included | 8 % of the Radeon of a Ryzen 7 7800X3D, 2 % of one CPU thread |
+| `deepfilternet` | DeepFilterNet3, a light noise suppressor: 48 kHz | the CPU, one thread | 4 % of one thread |
+
+The two light engines are other projects' models, downloaded from them on first use
+([`../THIRD_PARTY.md`](../THIRD_PARTY.md)). `voice-isolate --live --live-engine dtln --device rocm:1 --as-microphone`
+is a noise-suppressed microphone on the integrated GPU.
+
+`--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
+the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
+`economy` 80 ms chunks (19 to 20 %).
+
+```sh
+voice-isolate-gui                                 # the same in a window
+voice-isolate --list-devices                      # processors and audio devices
+voice-isolate --live --device rocm:0 --input-device "Microfone (USB" --output-device "Fone de ouvido"
+voice-isolate --live --device rocm:0 --as-microphone   # Windows: become the default microphone
+```
+
+`--live` runs the realtime model between a microphone and a playback device until Ctrl+C. Windows only lets a
+driver create a microphone, so `--as-microphone` needs a virtual audio cable (for example
+[VB-CABLE](https://vb-audio.com/Cable/)): the voice is played into the cable ("CABLE Input") and the cable's
+recording side ("CABLE Output") becomes the default Windows microphone until the session ends, when the previous
+one is restored; closing the window restores it too, and a session that was killed is undone by the next live
+run. `voice-isolate-gui` offers the same choices in a window (input, output or "use as the Windows microphone",
+processor, look-ahead) with level meters, the load and the delay.
+
+The loop processes 10, 20 or 40 ms at a time, chosen from the load it measures (`--live-chunk-ms` pins it): on
+an RX 7900 XT shared with a game at 92% GPU it holds about 50% of real time in 20 ms chunks, with a delay of
+about 120 ms. `--live-input-file speech.wav` feeds a file, looped at the pace of real time, instead of the
+microphone: a way to try the set-up without speaking. The status line (every 5 s) shows the load; above 100% the processor is too slow and input is
+dropped, which is what the CPU path does.
+
+The options are those of the Python `voice-isolate` (`--model`, `--mode`, `--lookahead`, `--block-frames`,
+`--window-frames`, `--crossfade-frames`, `--output-sr`, `--device`, `--offline-passes`, `--chunk-seconds`,
+`--overlap-seconds`, `--shard`, `--num-shards`, `--float32`, `--background`, `--no-background`). `--device`
+takes `cpu`, `rocm`, `rocm:N` or `auto`; precision is float32 (`fp16`/`bf16` are refused).
+
+```rust
+use voice_isolator::{audio, Options, VoiceIsolator, Mode};
+
+let vi = VoiceIsolator::load("inworld/voice-isolator", Options::default())?;
+let (wav, sr) = audio::load_audio("sample_14.wav")?;
+let voice = vi.isolate(&wav, sr, None, None, None)?;
+
+let live = VoiceIsolator::load("inworld/voice-isolator",
+    Options { mode: Mode::Streaming, lookahead_frames: 2, ..Options::default() })?;
+let mut session = live.stream(None, None, None, None, None)?;
+let mut out = vec![];
+for piece in wav.chunks(960) {
+    out.extend(session.push_mono(piece)?);   // 20 ms at a time
+}
+out.extend(session.flush_mono()?);
+```
+
+## Tests
+
+```sh
+cargo test --release                                   # unit, backend parity, batch and golden tests on the CPU
+VOICE_ISOLATOR_TEST_DEVICE=rocm cargo test --release --test golden --test batch   # goldens and batches on the GPU
+cargo run --release --example bench_stream -- ../../demo/examples/sample_14.wav rocm 480   # load at 10 ms pushes
+cargo run --release --example record_level -- "cable output" 10   # what reaches the cable while a session runs
+cargo run --release --example session_smoke -- rocm:0 8 --as-microphone   # the layer under the window
+cargo run --release --example compare_wavs -- render.wav cable.wav   # is the recording the model's render?
+VOICE_ISOLATOR_GUI_SELFCHECK=gui.png voice-isolate-gui   # the window: runs a session, saves a picture, closes
+```
+
+- `tests/golden.rs`: the four fixtures of the repository against the independent reference (tolerance 1e-4).
+- `tests/backend_parity.rs`: every backend operation on random data, the GPU against the CPU and the CPU against
+  a plain reference; the GPU half is skipped when HIP does not load.
+- `tests/batch.rs`: several clips at once, offline and streaming across window boundaries, against each alone.
+
+The golden and batch tests need the released checkpoints in the repository's `models/` folder
+(`denoiser.safetensors`, `denoiser_realtime.safetensors`); a missing one is reported as `SKIP`.
+
+## Layout
+
+| File | Python counterpart |
+| --- | --- |
+| `src/config.rs` | `model.VoiceIsolatorConfig`, `band_edges`, `window_samples` |
+| `src/model.rs` | `model.VoiceIsolatorNetwork` and its blocks |
+| `src/bands.rs` | `streaming._PackedBands`: the per-band encoders and heads as batched operations |
+| `src/live.rs`, `src/winmic.rs` | new: the live microphone mode and the Windows default-microphone switch |
+| `src/session.rs`, `src/gui.rs` | new: a live session on its own thread, and the window (`voice-isolate-gui`) |
+| `src/streaming.rs` | `streaming.Stream` |
+| `src/isolator.rs` | `isolator.VoiceIsolator` |
+| `src/weights.rs` | `isolator.read_checkpoint` (safetensors) |
+| `src/dsp.rs` | `torch.stft` / `torch.istft`, `correction` |
+| `src/resample.rs` | `audio.resample` (torchaudio kaiser_best) |
+| `src/audio.rs` | `audio.load_audio`, `save_audio`, `fit_length` |
+| `src/registry.rs` | `registry` |
+| `src/main.rs` | `cli` |
+| `src/backend/` | PyTorch kernels: `cpu.rs` (rayon), `hip.rs` + `kernels.hip` (ROCm) |
+
+Port decisions and status: [`../DECISIONS.md`](../DECISIONS.md), [`../MAP.md`](../MAP.md).

@@ -1,0 +1,934 @@
+//! `voice-isolate-gui`: the live mode in a window, laid out like a
+//! noise-suppression panel: input device, output device (or "use as the
+//! Windows microphone"), processor, a start/stop button and what the
+//! session is doing (levels, load, delay).
+//!
+//! The window only draws and collects choices; the session itself runs on
+//! its own thread (`session.rs`), so closing the window ends it and puts the
+//! default microphone back. Labels are in Portuguese or English, after the
+//! system's language, with a switch in the corner.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::time::Duration;
+
+use eframe::egui::{self, Color32, RichText};
+use voice_isolator::backend::hip;
+use voice_isolator::engine::EngineKind;
+use voice_isolator::live::{
+    self, AudioDevices, GpuUse, LiveEvent, LiveInfo, LiveOptions, LiveStatus, Verdict,
+};
+use voice_isolator::registry;
+use voice_isolator::session::{LiveSession, SessionMessage, SessionSettings};
+
+const GREEN: Color32 = Color32::from_rgb(70, 190, 110);
+const YELLOW: Color32 = Color32::from_rgb(230, 180, 60);
+const RED: Color32 = Color32::from_rgb(225, 80, 70);
+const LOOKAHEADS: [usize; 3] = [0, 2, 4];
+
+enum Phase {
+    Idle,
+    /// The model is loading and the devices are opening.
+    Starting,
+    Running(Box<LiveInfo>),
+    Failed(String),
+}
+
+struct Gui {
+    portuguese: bool,
+    devices: AudioDevices,
+    devices_error: Option<String>,
+    /// (device spec, label) of each processor.
+    processors: Vec<(String, String)>,
+    /// The chosen input and output by name; empty for the system default.
+    input: String,
+    output: String,
+    processor: usize,
+    as_microphone: bool,
+    lookahead: usize,
+    gpu_use: GpuUse,
+    engine: EngineKind,
+    session: Option<LiveSession>,
+    phase: Phase,
+    status: Option<LiveStatus>,
+    /// The meters, falling slowly from their last peak.
+    input_level: f32,
+    output_level: f32,
+    self_check: Option<SelfCheck>,
+}
+
+fn system_is_portuguese() -> bool {
+    #[cfg(windows)]
+    {
+        // SAFETY: a call without arguments that returns a language id.
+        let id = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+        (id & 0x3ff) == 0x16
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("LANG").is_ok_and(|l| l.starts_with("pt"))
+    }
+}
+
+fn processors() -> Vec<(String, String)> {
+    let mut list = vec![(
+        "cpu".to_string(),
+        format!(
+            "CPU ({} threads)",
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        ),
+    )];
+    if let Ok(names) = hip::device_names() {
+        for (i, n) in names.iter().enumerate() {
+            list.push((format!("rocm:{i}"), format!("GPU {i} - {n}")));
+        }
+    }
+    list
+}
+
+/// A peak in [0, 1] as a meter position: -60 dB to 0 dB.
+fn meter(peak: f32) -> f32 {
+    if peak <= 0.0 {
+        return 0.0;
+    }
+    ((20.0 * peak.log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+fn settings_file() -> std::path::PathBuf {
+    registry::cache_dir().join("gui-settings.txt")
+}
+
+impl Gui {
+    fn with(
+        devices: AudioDevices,
+        devices_error: Option<String>,
+        processors: Vec<(String, String)>,
+    ) -> Gui {
+        // a GPU when there is one; the cable as the microphone when there is one
+        let processor = usize::from(processors.len() > 1);
+        let cable = devices.cables.iter().any(|c| c.2);
+        Gui {
+            portuguese: system_is_portuguese(),
+            output: devices.default_output.clone().unwrap_or_default(),
+            devices,
+            devices_error,
+            processors,
+            input: String::new(),
+            processor,
+            as_microphone: cable,
+            lookahead: 0,
+            gpu_use: GpuUse::default(),
+            engine: EngineKind::default(),
+            session: None,
+            phase: Phase::Idle,
+            status: None,
+            input_level: 0.0,
+            output_level: 0.0,
+            self_check: None,
+        }
+    }
+
+    fn new() -> Gui {
+        // a session that Windows ended under it (a shutdown, a kill) left the
+        // cable as the default microphone: put the real one back before the
+        // devices are listed, not only when a session is started
+        #[cfg(windows)]
+        voice_isolator::winmic::recover();
+        let (devices, error) = match live::audio_devices() {
+            Ok(d) => (d, None),
+            Err(e) => (AudioDevices::default(), Some(format!("{e:#}"))),
+        };
+        let mut gui = Gui::with(devices, error, processors());
+        gui.load_settings();
+        gui.self_check = SelfCheck::from_env();
+        gui
+    }
+
+    fn tr(&self, pt: &'static str, en: &'static str) -> &'static str {
+        if self.portuguese {
+            pt
+        } else {
+            en
+        }
+    }
+
+    fn load_settings(&mut self) {
+        let Ok(text) = std::fs::read_to_string(settings_file()) else {
+            return;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "input" if value.is_empty() || self.devices.inputs.iter().any(|n| n == value) => {
+                    self.input = value.to_string()
+                }
+                "output" if self.devices.outputs.iter().any(|n| n == value) => {
+                    self.output = value.to_string()
+                }
+                "processor" => {
+                    if let Some(i) = self.processors.iter().position(|p| p.0 == value) {
+                        self.processor = i;
+                    }
+                }
+                "as_microphone" => {
+                    self.as_microphone = value == "1" && self.plain_cable().is_some()
+                }
+                "lookahead" => {
+                    self.lookahead = value
+                        .parse()
+                        .ok()
+                        .filter(|l| LOOKAHEADS.contains(l))
+                        .unwrap_or(0)
+                }
+                "gpu_use" => self.gpu_use = GpuUse::parse(value).unwrap_or_default(),
+                "engine" => self.engine = EngineKind::parse(value).unwrap_or_default(),
+                "language" => self.portuguese = value == "pt",
+                _ => {}
+            }
+        }
+    }
+
+    fn save_settings(&self) {
+        let text = format!(
+            "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\n",
+            self.input,
+            self.output,
+            self.processors
+                .get(self.processor)
+                .map_or("cpu", |p| p.0.as_str()),
+            u8::from(self.as_microphone),
+            self.lookahead,
+            self.gpu_use.name(),
+            self.engine.name(),
+            if self.portuguese { "pt" } else { "en" }
+        );
+        let path = settings_file();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+
+    /// The (playback side, recording side) of the cable the microphone option uses.
+    fn plain_cable(&self) -> Option<(&str, &str)> {
+        let plain: Vec<&(String, String, bool)> =
+            self.devices.cables.iter().filter(|c| c.2).collect();
+        let chosen = match plain.as_slice() {
+            [only] => Some(*only),
+            several => several
+                .iter()
+                .find(|c| c.0.to_lowercase().starts_with("cable input"))
+                .copied(),
+        };
+        chosen.map(|c| (c.0.as_str(), c.1.as_str()))
+    }
+
+    fn busy(&self) -> bool {
+        self.session.is_some()
+    }
+
+    fn refresh_devices(&mut self) {
+        match live::audio_devices() {
+            Ok(d) => {
+                self.devices_error = None;
+                self.refresh_devices_from(d);
+            }
+            Err(e) => self.devices_error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Takes a new device listing and drops the choices it no longer holds.
+    fn refresh_devices_from(&mut self, devices: AudioDevices) {
+        self.devices = devices;
+        if !self.input.is_empty() && !self.devices.inputs.contains(&self.input) {
+            self.input.clear();
+        }
+        if !self.devices.outputs.contains(&self.output) {
+            self.output = self.devices.default_output.clone().unwrap_or_default();
+        }
+        if self.plain_cable().is_none() {
+            self.as_microphone = false;
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        self.save_settings();
+        let settings = SessionSettings {
+            model: registry::REPO_ID.to_string(),
+            device: self
+                .processors
+                .get(self.processor)
+                .map_or("cpu".to_string(), |p| p.0.clone()),
+            lookahead_frames: self.lookahead,
+            engine: self.engine,
+            live: LiveOptions {
+                input: Some(self.input.clone()).filter(|s| !s.is_empty()),
+                output: if self.as_microphone {
+                    None
+                } else {
+                    Some(self.output.clone()).filter(|s| !s.is_empty())
+                },
+                as_microphone: self.as_microphone,
+                gpu_use: self.gpu_use,
+                input_file: self.self_check.as_ref().and_then(|c| c.input_file.clone()),
+                status_every: Duration::from_millis(200),
+                ..LiveOptions::default()
+            },
+        };
+        let wake = ctx.clone();
+        self.status = None;
+        self.phase = Phase::Starting;
+        self.session = Some(LiveSession::start(settings, move || wake.request_repaint()));
+    }
+
+    fn poll(&mut self) {
+        // read before the messages are drained: a session that ended with its
+        // Finished message still on the way is not misreported below
+        let ended = self.session.as_ref().is_some_and(|s| s.finished());
+        let messages = self.session.as_ref().map(|s| s.poll()).unwrap_or_default();
+        let reported = messages
+            .iter()
+            .any(|m| matches!(m, SessionMessage::Finished(_)));
+        if ended && !reported {
+            self.session = None;
+            self.status = None;
+            self.phase = Phase::Failed(
+                self.tr(
+                    "a sessão terminou de forma inesperada",
+                    "the session ended unexpectedly",
+                )
+                .to_string(),
+            );
+        }
+        for message in messages {
+            match message {
+                SessionMessage::Event(LiveEvent::Started(info)) => {
+                    self.phase = Phase::Running(Box::new(info))
+                }
+                SessionMessage::Event(LiveEvent::Status(s)) => {
+                    self.input_level = self.input_level.max(meter(s.input_peak));
+                    self.output_level = self.output_level.max(meter(s.output_peak));
+                    self.status = Some(s);
+                }
+                SessionMessage::Finished(error) => {
+                    // joins the thread: the devices are closed and the
+                    // microphone restored before the window says "stopped"
+                    self.session = None;
+                    self.status = None;
+                    self.phase = error.map_or(Phase::Idle, Phase::Failed);
+                }
+            }
+        }
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let editable = !self.busy();
+        let default_text = self.tr("Usar padrão", "Use default");
+        let width = (ui.available_width() - 150.0).max(180.0);
+        egui::Grid::new("settings")
+            .num_columns(2)
+            .spacing([12.0, 10.0])
+            .show(ui, |ui| {
+                ui.label(self.tr("Dispositivo de entrada", "Input device"));
+                ui.add_enabled_ui(editable, |ui| {
+                    let shown = if self.input.is_empty() {
+                        match &self.devices.default_input {
+                            Some(n) => format!("{default_text} ({n})"),
+                            None => default_text.to_string(),
+                        }
+                    } else {
+                        self.input.clone()
+                    };
+                    egui::ComboBox::from_id_salt("input")
+                        .width(width)
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.input, String::new(), default_text);
+                            for name in self.devices.inputs.clone() {
+                                ui.selectable_value(&mut self.input, name.clone(), name);
+                            }
+                        });
+                });
+                ui.end_row();
+
+                ui.label(self.tr("Dispositivo de saída", "Output device"));
+                let cable = self.plain_cable().map(|(render, _)| render.to_string());
+                ui.add_enabled_ui(editable && !self.as_microphone, |ui| {
+                    let shown = match (&cable, self.as_microphone) {
+                        (Some(render), true) => render.clone(),
+                        _ => self.output.clone(),
+                    };
+                    egui::ComboBox::from_id_salt("output")
+                        .width(width)
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for name in self.devices.outputs.clone() {
+                                ui.selectable_value(&mut self.output, name.clone(), name);
+                            }
+                        });
+                });
+                ui.end_row();
+
+                ui.label("");
+                let microphone = self.plain_cable().map(|(_, capture)| capture.to_string());
+                ui.add_enabled_ui(editable && microphone.is_some(), |ui| {
+                    ui.vertical(|ui| {
+                        let label = self.tr(
+                            "Usar como microfone do Windows",
+                            "Use as the Windows microphone",
+                        );
+                        ui.checkbox(&mut self.as_microphone, label);
+                        match &microphone {
+                            Some(capture) => ui.small(format!(
+                                "{} \"{capture}\"",
+                                self.tr("Os aplicativos gravam de", "Applications record from")
+                            )),
+                            None => ui.small(self.tr(
+                                "Requer um cabo de áudio virtual (por exemplo, VB-CABLE)",
+                                "Needs a virtual audio cable (for example VB-CABLE)",
+                            )),
+                        };
+                    });
+                });
+                ui.end_row();
+
+                ui.label(self.tr("Modelo", "Model"));
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.horizontal(|ui| {
+                        for kind in EngineKind::ALL {
+                            let label = match kind {
+                                EngineKind::VoiceIsolator => "Voice Isolator",
+                                EngineKind::Dtln => "DTLN",
+                                EngineKind::DeepFilterNet => "DeepFilterNet3",
+                            };
+                            ui.selectable_value(&mut self.engine, kind, label);
+                        }
+                        ui.small(match self.engine {
+                            EngineKind::VoiceIsolator => {
+                                self.tr("melhor qualidade, GPU rápida", "best quality, fast GPU")
+                            }
+                            EngineKind::Dtln => {
+                                self.tr("leve, 16 kHz, GPU ou CPU", "light, 16 kHz, GPU or CPU")
+                            }
+                            EngineKind::DeepFilterNet => {
+                                self.tr("leve, 48 kHz, só CPU", "light, 48 kHz, CPU only")
+                            }
+                        });
+                    });
+                });
+                ui.end_row();
+
+                ui.label(self.tr("Processador", "Processor"));
+                ui.add_enabled_ui(editable && self.engine.runs_on_gpu(), |ui| {
+                    let shown = if self.engine.runs_on_gpu() {
+                        self.processors
+                            .get(self.processor)
+                            .map_or(String::new(), |p| p.1.clone())
+                    } else {
+                        self.tr(
+                            "CPU (este modelo só usa a CPU)",
+                            "CPU (this model runs on the CPU only)",
+                        )
+                        .to_string()
+                    };
+                    egui::ComboBox::from_id_salt("processor")
+                        .width(width)
+                        .selected_text(shown)
+                        .show_ui(ui, |ui| {
+                            for (i, (_, label)) in self.processors.clone().into_iter().enumerate() {
+                                ui.selectable_value(&mut self.processor, i, label);
+                            }
+                        });
+                });
+                ui.end_row();
+
+                ui.label(self.tr("Antecipação", "Look-ahead"));
+                ui.add_enabled_ui(editable && self.engine == EngineKind::VoiceIsolator, |ui| {
+                    ui.horizontal(|ui| {
+                        for frames in LOOKAHEADS {
+                            ui.selectable_value(
+                                &mut self.lookahead,
+                                frames,
+                                format!("{} ms", frames * 10),
+                            );
+                        }
+                        ui.small(self.tr(
+                            "mais = melhor qualidade, mais atraso",
+                            "more = better quality, more delay",
+                        ));
+                    });
+                });
+                ui.end_row();
+
+                ui.label(if self.engine.runs_on_gpu() {
+                    self.tr("Uso da GPU", "GPU use")
+                } else {
+                    self.tr("Uso da CPU", "CPU use")
+                });
+                ui.add_enabled_ui(editable, |ui| {
+                    ui.horizontal(|ui| {
+                        for choice in GpuUse::ALL {
+                            let label = match choice {
+                                GpuUse::Responsive => self.tr("Menor atraso", "Least delay"),
+                                GpuUse::Balanced => self.tr("Equilibrado", "Balanced"),
+                                GpuUse::Economy => self.tr("Econômico", "Economy"),
+                            };
+                            ui.selectable_value(&mut self.gpu_use, choice, label);
+                        }
+                        ui.small(self.tr("menos uso = mais atraso", "less use = more delay"));
+                    });
+                });
+                ui.end_row();
+            });
+    }
+
+    fn status_ui(&mut self, ui: &mut egui::Ui) {
+        let (text, color) = match &self.phase {
+            Phase::Idle => (
+                self.tr("Parado", "Stopped").to_string(),
+                ui.visuals().weak_text_color(),
+            ),
+            Phase::Starting => (
+                self.tr(
+                    "Carregando o modelo e abrindo os dispositivos…",
+                    "Loading the model and opening the devices…",
+                )
+                .to_string(),
+                YELLOW,
+            ),
+            Phase::Running(info) => match &info.microphone {
+                Some(m) => (
+                    format!(
+                        "{} \"{m}\"",
+                        self.tr(
+                            "Ativo: o microfone do Windows agora é",
+                            "Running: the Windows microphone is now"
+                        )
+                    ),
+                    GREEN,
+                ),
+                None => (
+                    format!(
+                        "{} \"{}\"",
+                        self.tr("Ativo: tocando em", "Running: playing on"),
+                        info.output
+                    ),
+                    GREEN,
+                ),
+            },
+            Phase::Failed(e) => (format!("{}: {e}", self.tr("Erro", "Error")), RED),
+        };
+        ui.label(RichText::new(text).color(color));
+        let Phase::Running(info) = &self.phase else {
+            return;
+        };
+        let info = info.clone();
+        ui.add_space(6.0);
+        let bar = |ui: &mut egui::Ui, label: &str, value: f32, text: String, color: Color32| {
+            ui.horizontal(|ui| {
+                ui.add_sized([110.0, 18.0], egui::Label::new(label));
+                ui.add(
+                    egui::ProgressBar::new(value.clamp(0.0, 1.0))
+                        .text(text)
+                        .fill(color),
+                );
+            });
+        };
+        bar(
+            ui,
+            self.tr("Microfone", "Microphone"),
+            self.input_level,
+            String::new(),
+            GREEN,
+        );
+        bar(
+            ui,
+            self.tr("Voz isolada", "Isolated voice"),
+            self.output_level,
+            String::new(),
+            GREEN,
+        );
+        if let Some(s) = self.status {
+            let color = if s.load < 0.7 {
+                GREEN
+            } else if s.load < 1.0 {
+                YELLOW
+            } else {
+                RED
+            };
+            bar(
+                ui,
+                self.tr("Carga", "Load"),
+                s.load as f32,
+                format!("{:.0}%", 100.0 * s.load),
+                color,
+            );
+            let delay = info.algorithmic_latency_ms + s.chunk_ms + s.queue_ms;
+            ui.small(format!(
+                "{}: {} · {} ~{delay:.0} ms ({} {:.0} ms)",
+                self.tr("Processador", "Processor"),
+                info.processor,
+                self.tr("atraso", "delay"),
+                self.tr("blocos de", "chunks of"),
+                s.chunk_ms
+            ));
+            match s.verdict {
+                Verdict::Ok => {}
+                Verdict::Uneven => {
+                    ui.colored_label(
+                        YELLOW,
+                        self.tr(
+                            "O processador travou por instantes.",
+                            "The processor stalled for a moment.",
+                        ),
+                    );
+                }
+                Verdict::TooSlow => {
+                    ui.colored_label(
+                        RED,
+                        self.tr(
+                            "Lento demais para tempo real: escolha um processador mais rápido.",
+                            "Too slow for real time: choose a faster processor.",
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drives the self-check: start, wait, take the picture, close.
+    fn run_self_check(&mut self, ctx: &egui::Context) {
+        let Some(check) = self.self_check.as_mut() else {
+            return;
+        };
+        ctx.request_repaint_after(Duration::from_millis(50));
+        let elapsed = check.begun.elapsed().as_secs_f64();
+        let start_now = !check.started;
+        check.started = true;
+        let request_now = !check.requested
+            && (elapsed > 9.0 || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_))));
+        if request_now {
+            check.requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+        }
+        let png = check.png.clone();
+        if start_now {
+            self.start(ctx);
+        }
+        let image = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = image {
+            let rgba: Vec<u8> = image.pixels.iter().flat_map(|p| p.to_array()).collect();
+            let saved = write_png(&png, image.size[0], image.size[1], &rgba);
+            eprintln!(
+                "self-check: picture {} ({saved:?}); state: {}",
+                png,
+                match &self.phase {
+                    Phase::Idle => "stopped".to_string(),
+                    Phase::Starting => "starting".to_string(),
+                    Phase::Running(i) => format!("running on {}", i.processor),
+                    Phase::Failed(e) => format!("failed: {e}"),
+                }
+            );
+            // ends the session and waits: the microphone is back before the window goes
+            self.session = None;
+            self.self_check = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
+        self.poll();
+        // the meters fall back between reports
+        self.input_level *= 0.92;
+        self.output_level *= 0.92;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Voice Isolator");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button(if self.portuguese { "EN" } else { "PT" })
+                        .clicked()
+                    {
+                        self.portuguese = !self.portuguese;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.busy(),
+                            egui::Button::new(self.tr("Atualizar dispositivos", "Refresh devices"))
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.refresh_devices();
+                    }
+                });
+            });
+            ui.small(self.tr(
+                "Isola a sua voz do ruído ao redor, em tempo real.",
+                "Isolates your voice from the noise around it, in real time.",
+            ));
+            ui.add_space(10.0);
+            if let Some(e) = &self.devices_error {
+                ui.colored_label(RED, e);
+            }
+            self.settings_ui(ui);
+            ui.add_space(14.0);
+            let (label, enabled) = match (&self.phase, self.busy()) {
+                (Phase::Starting, _) => (self.tr("Cancelar", "Cancel"), true),
+                (_, true) => (self.tr("Parar", "Stop"), true),
+                (_, false) => (self.tr("Iniciar", "Start"), true),
+            };
+            // centered and as wide as the window
+            let clicked = ui
+                .vertical_centered_justified(|ui| {
+                    let button = egui::Button::new(RichText::new(label).size(17.0))
+                        .min_size(egui::vec2(0.0, 38.0));
+                    ui.add_enabled(enabled, button).clicked()
+                })
+                .inner;
+            if clicked {
+                match &self.session {
+                    Some(s) => s.stop(),
+                    None => self.start(ctx),
+                }
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            self.status_ui(ui);
+        });
+        if self.busy() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.run_self_check(ctx);
+    }
+}
+
+/// The self-check (`VOICE_ISOLATOR_GUI_SELFCHECK=<png path>`): the window
+/// opens without taking the focus, starts a session with the saved choices,
+/// saves a picture of itself after a few seconds and closes. It is how the
+/// window is checked without a person in front of it.
+struct SelfCheck {
+    png: String,
+    /// An audio file to feed instead of the microphone
+    /// (`VOICE_ISOLATOR_GUI_SELFCHECK_INPUT`), so the check does not depend
+    /// on someone speaking.
+    input_file: Option<String>,
+    begun: std::time::Instant,
+    started: bool,
+    requested: bool,
+}
+
+impl SelfCheck {
+    fn from_env() -> Option<SelfCheck> {
+        let png = std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK")
+            .ok()
+            .filter(|p| !p.is_empty())?;
+        Some(SelfCheck {
+            png,
+            input_file: std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_INPUT")
+                .ok()
+                .filter(|p| !p.is_empty()),
+            begun: std::time::Instant::now(),
+            started: false,
+            requested: false,
+        })
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// An uncompressed RGBA PNG (stored deflate blocks): enough for a picture
+/// of the window without an image library.
+fn write_png(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::Result<()> {
+    let mut raw = Vec::with_capacity(height * (1 + 4 * width));
+    for row in rgba.chunks(4 * width) {
+        raw.push(0);
+        raw.extend_from_slice(row);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + v as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, block) in blocks.iter().enumerate() {
+        zlib.push(u8::from(i + 1 == blocks.len()));
+        zlib.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(block);
+    }
+    zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+    let mut chunk = |kind: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    };
+    let mut header = Vec::new();
+    header.extend_from_slice(&(width as u32).to_be_bytes());
+    header.extend_from_slice(&(height as u32).to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &header);
+    chunk(b"IDAT", &zlib);
+    chunk(b"IEND", &[]);
+    std::fs::write(path, out)
+}
+
+impl eframe::App for Gui {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Voice Isolator")
+            .with_inner_size([540.0, 470.0])
+            .with_min_inner_size([460.0, 400.0])
+            // the self-check must not take the focus from whatever is in front
+            .with_active(std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_none()),
+        ..Default::default()
+    };
+    // dropping the app at exit stops the session and waits for it
+    eframe::run_native(
+        "Voice Isolator",
+        options,
+        Box::new(|_cc| Ok(Box::new(Gui::new()))),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gui() -> Gui {
+        let devices = AudioDevices {
+            inputs: vec![
+                "CABLE Output (VB-Audio Virtual Cable)".into(),
+                "Microfone (USB)".into(),
+            ],
+            default_input: Some("Microfone (USB)".into()),
+            outputs: vec![
+                "CABLE Input (VB-Audio Virtual Cable)".into(),
+                "Alto-falantes (USB)".into(),
+            ],
+            default_output: Some("Alto-falantes (USB)".into()),
+            cables: vec![(
+                "CABLE Input (VB-Audio Virtual Cable)".into(),
+                "CABLE Output (VB-Audio Virtual Cable)".into(),
+                true,
+            )],
+        };
+        Gui::with(
+            devices,
+            None,
+            vec![
+                ("cpu".into(), "CPU".into()),
+                ("rocm:0".into(), "GPU 0 - Test".into()),
+            ],
+        )
+    }
+
+    /// Draws one frame without a window and returns how many shapes it made.
+    fn frame(gui: &mut Gui) -> usize {
+        let ctx = egui::Context::default();
+        let output = ctx.run(egui::RawInput::default(), |ctx| gui.draw(ctx));
+        output.shapes.len()
+    }
+
+    #[test]
+    fn defaults_follow_the_machine() {
+        let g = gui();
+        assert_eq!(g.processor, 1, "a GPU is preferred when there is one");
+        assert!(
+            g.as_microphone,
+            "the cable is used as the microphone when there is one"
+        );
+        assert_eq!(
+            g.plain_cable(),
+            Some((
+                "CABLE Input (VB-Audio Virtual Cable)",
+                "CABLE Output (VB-Audio Virtual Cable)"
+            ))
+        );
+        let mut none = gui();
+        none.devices.cables.clear();
+        none.refresh_devices_from(none.devices.clone());
+        assert!(!none.as_microphone);
+    }
+
+    #[test]
+    fn every_state_draws_in_both_languages() {
+        let mut g = gui();
+        for portuguese in [true, false] {
+            g.portuguese = portuguese;
+            g.phase = Phase::Idle;
+            assert!(frame(&mut g) > 0);
+            g.phase = Phase::Starting;
+            assert!(frame(&mut g) > 0);
+            g.phase = Phase::Failed("the input device stopped".into());
+            assert!(frame(&mut g) > 0);
+            g.phase = Phase::Running(Box::new(LiveInfo {
+                input: "Microfone (USB)".into(),
+                input_rate: 48000,
+                input_channels: 1,
+                output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                output_rate: 48000,
+                output_channels: 2,
+                processor: "rocm:0 (Test)".into(),
+                algorithmic_latency_ms: 42.7,
+                microphone: Some("CABLE Output (VB-Audio Virtual Cable)".into()),
+            }));
+            for (load, verdict) in [
+                (0.5, Verdict::Ok),
+                (0.9, Verdict::Uneven),
+                (1.4, Verdict::TooSlow),
+            ] {
+                g.status = Some(LiveStatus {
+                    load,
+                    queue_ms: 55.0,
+                    chunk_ms: 20.0,
+                    gaps: 0,
+                    dropped_input_s: 0.0,
+                    dropped_output_s: 0.0,
+                    input_peak: 0.3,
+                    output_peak: 0.2,
+                    verdict,
+                });
+                assert!(frame(&mut g) > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_meter_spans_sixty_decibels() {
+        assert_eq!(meter(0.0), 0.0);
+        assert_eq!(meter(1.0), 1.0);
+        assert!((meter(0.001) - 0.0).abs() < 1e-6);
+        assert!((meter(0.0316) - 0.5).abs() < 0.01);
+    }
+}

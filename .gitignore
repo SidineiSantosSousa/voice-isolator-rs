@@ -20,3 +20,10 @@ bench/data/
 docs/audio/
 *.safetensors
 !tests/fixtures/*.safetensors
+
+# the Rust port: build output, binaries, the installer package, local renders and pictures
+rust/bin/
+rust/installer/*.msi
+rust/research/listen/
+rust/voice-isolator-rs/target/
+rust/voice-isolator-rs/docs/gui.png

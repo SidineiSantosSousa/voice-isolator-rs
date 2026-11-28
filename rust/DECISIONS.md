@@ -1,0 +1,281 @@
+# Decisions of the Rust port
+
+Short ADRs, numbered in order and never renumbered (the rust-anything whole-app format).
+
+## ADR-001: Scope is the inference package and its CLI
+Status: accepted (2026-11-27)
+Context: `rust-anything analyze --whole-app` (see `research/analyze-whole-app.md`) splits the repository into
+`src/inworld/voice_isolation/` (3077 lines), `bench/` (15k lines, depends on ASR and external models) and
+`demo/` (Gradio).
+Decision: port the inference package: the network (offline and streaming), STFT/iSTFT, kaiser_best
+resampling, audio I/O, the registry with sha256 checks, and the `voice-isolate` CLI. `bench/`, `demo/`,
+the notebook and `voice-isolate-doctor` stay in Python (`--list-devices` covers the device part of the doctor).
+Consequences: the Python benchmark keeps scoring the Python package; the Rust binary is a drop-in for
+`voice-isolate` only.
+
+## ADR-002: The equivalence bar is the golden fixtures
+Status: accepted (2026-11-27)
+Context: rust-anything's `record`/`gate` loop runs the original to record cases, which needs Python and PyTorch
+on this machine. The repository already ships golden fixtures rendered by an independent training reference,
+with a 1e-4 absolute tolerance (`tests/fixtures/*/meta.json`).
+Decision: the port is done when all four fixtures (`offline_3s`, `offline_11s`, `realtime_stream_3s`,
+`realtime_stream_11s`) match sample for sample within their tolerance (`tests/golden.rs`), plus the rest of the
+gate's definition of done run by hand: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+`cargo test`, and `unsafe` confined to the FFI and GEMM boundaries (ADR-005). `rust-anything gate` itself needs
+a `bridge`-made crate and is not run.
+Consequences: no PyO3 bridge, no `enable` switch-over inside the Python package; the Rust crate is a standalone
+library and binary. Results: max abs error 2.9e-7 to 3.6e-7 on the CPU and 2.0e-7 to 3.6e-7 on an RX 7900 XT
+(ROCm 7.2), on all four fixtures.
+
+## ADR-003: GPU through ROCm/HIP, loaded at run time
+Status: accepted (2026-11-27), verified on the RX 7900 XT with ROCm 7.2
+Context: the target GPU is an AMD Radeon RX 7900 XT (gfx1100) on Windows. Rust ML frameworks either lack ROCm
+(candle) or support it on Linux only (burn's cubecl-hip, ROCm libtorch). The AMD HIP SDK for Windows ships
+`amdhip64`, `hiprtc` and `hipblas`/`rocblas` for gfx1100.
+Decision: a small backend of our own (`src/backend/`): one set of row-major float32 operations with a CPU
+implementation (rayon + matrixmultiply) and a HIP one. HIP kernels (`kernels.hip`) are compiled at run time by
+hiprtc for the GPU in use; matrix products go to hipBLAS. The libraries are loaded with `libloading` from
+`HIP_PATH`, `C:\Program Files\AMD\ROCm\*\bin` or `/opt/rocm*/lib`, so the binary builds without the SDK and
+falls back to the CPU (`--device auto`) when it is absent. The same code runs on Linux ROCm.
+Consequences: no compile-time dependency on the SDK; the first GPU run per process pays a few seconds of hiprtc
+compilation. `VOICE_ISOLATOR_HIP_ARCH` forces a target if hiprtc cannot infer it. HIP keeps its current device
+per thread, so every entry point of `hip.rs` makes its device current under the device's lock; one `Hip` exists
+per device index (`Hip::shared`), and its memory pool, hipBLAS handle and kernel module are released when the
+last user and the last buffer are gone. `rocm:0` and `rocm:1` can be used side by side and from any thread.
+
+## ADR-004: Only safetensors checkpoints
+Status: accepted (2026-11-27)
+Context: the Python package also reads training `.pt` files with `torch.load(weights_only=True)`, a pickle
+format.
+Decision: read the release format only (`.safetensors` with the `config` metadata). F32, F16, BF16 and F64
+tensors are accepted and widened to float32.
+Consequences: training checkpoints must be exported to safetensors first; the error says so.
+
+## ADR-005: `unsafe` lives at the foreign boundaries
+Status: accepted (2026-11-27), extended by ADR-010
+Context: calling HIP is FFI, the CPU GEMM (matrixmultiply) takes raw pointers, and Windows audio endpoints are COM.
+Decision: `unsafe` appears only in `backend/hip.rs` (every HIP, hiprtc and hipBLAS call), `backend/cpu.rs`
+(sgemm calls and disjoint parallel writes) and `winmic.rs` (COM calls), each block with a `SAFETY` comment.
+The model, streaming, live loop, DSP and CLI code is safe Rust.
+
+## ADR-006: float32 everywhere
+Status: accepted (2026-11-27)
+Context: Python's `precision="auto"` runs bfloat16 autocast on CUDA and float32 elsewhere; the goldens are
+float32 renders.
+Decision: the port runs float32 on both backends; `--precision auto|fp32` are accepted, `fp16`/`bf16` are
+refused with a clear message.
+Consequences: GPU output matches the CPU and the goldens to float32 rounding instead of bf16 rounding.
+
+## ADR-007: Streaming keeps the Python semantics, with fixed-size attention buffers
+Status: accepted (2026-11-27)
+Context: `streaming.Stream` grows each lane's key/value buffers from 64 slots by doubling, and packs the band
+layers for fewer GPU dispatches.
+Decision: allocate each lane's buffers at full capacity on first use (slots keep their index, so the output is
+the same), without zeroing them (a lane reads only the slots it has written), and reserve them, with the spare
+pair the second lane takes, on the first push. The band encoders and heads are packed (ADR-011). Lanes,
+crossfades, window boundaries, compaction with rotary correction, look-ahead reads, per-clip `lengths` and the
+release/trim bookkeeping follow the Python code line by line.
+
+## ADR-008: Audio formats
+Status: accepted (2026-11-27)
+Decision: read WAV (hound) and FLAC, MP3 and Ogg Vorbis (symphonia); write WAV (float32, or PCM16 with peaks
+above full scale scaled down, as `save_audio`). Opus is not decoded.
+
+## ADR-009: Build directory outside the session folder on Windows
+Status: accepted (2026-11-27)
+Context: the working folder's path is long enough that Cargo's build-script paths exceed Windows' MAX_PATH.
+Decision: build with a short `CARGO_TARGET_DIR` (for example `%USERPROFILE%\.cache\vi-rs-target`) when the
+checkout lives in a deep folder. The GNU toolchain (`stable-x86_64-pc-windows-gnu`) is used because MSVC Build
+Tools are not installed; HIP is loaded dynamically, so no import libraries are needed.
+
+## ADR-010: Live mode, and "set as Windows microphone" through a virtual cable
+Status: accepted (2026-11-27), verified with VB-CABLE; the processing step is refined by ADR-013
+Context: the user wants the isolator to work like a noise-suppression panel: pick an input device, an output
+device and a processor, and have applications record the clean voice as a microphone. On Windows only an audio
+driver can create a recording endpoint; a user-mode program cannot.
+Decision: `voice-isolate --live` captures a microphone (cpal/WASAPI), runs the realtime model through a
+streaming session and plays the voice on `--output-device`. `--as-microphone` plays into the render side of an
+installed virtual audio cable (endpoints named "<x> Input (...)" / "<x> Output (...)", the VB-CABLE family) and
+makes the cable's capture side the default recording device for all three roles through `IPolicyConfig`
+(undocumented, the interface the Sound control panel uses, called through its vtable); the previous defaults
+are restored when the session ends, Ctrl+C included. Rate conversion on both sides reuses the kaiser_best
+filter as a streaming polyphase resampler. When the processor is slower than real time, input older than 0.5 s
+is dropped and the status line says so.
+Consequences: a virtual cable driver must be installed once (we do not ship a driver). Realtime needs a
+processor faster than the CPU path measured here (about 6x slower than real time on 16 threads): the ROCm
+backend is the intended one. The previous default is restored by the guard on a normal exit or Ctrl+C, by a
+console control handler when the window is closed, and by the next live run after a kill or a power loss, from
+a state file in the cache folder. That file is held open without sharing while a switch is in force, so a
+second session neither undoes the first one's switch nor switches on top of it. VoiceMeeter's endpoints pair
+up by name like a cable but are a mixer's: they are used only when named with `--output-device`.
+
+## ADR-011: Packed band layers, and no start-up cost inside a live session
+Status: accepted (2026-11-27)
+Context: on the GPU a streaming block cost about 8 ms whatever its size, almost all of it the dispatch of some
+740 small operations; 460 of them were the 46 per-band encoders and the 46 per-band heads. With 10 ms pushes
+that is 88% of real time. The first block of a session took 290 ms (allocations, hipBLAS start-up) and the
+first two-lane block 30 ms.
+Decision: `bands.rs` stacks the bands' weights, zero-padded to the widest band, as Python's `_PackedBands`
+does, so the encoder is one batched product and the decoder two, over every band; the encoder's layer norm
+runs on the host before the single upload. `add_bias` and `layernorm` take one weight row per group of rows.
+`VoiceIsolator::warm_up` runs two throwaway sessions over silence (one with tiny windows, to go through
+two-lane blocks) before a live session opens its devices.
+Consequences: 49% of real time at 10 ms pushes and 16% at 40 ms, worst block 6 ms after warm-up. The same
+code serves the offline path and the CPU. `tests/batch.rs` covers the batch axis (several clips, two lanes),
+which the goldens do not.
+
+## ADR-012: What the review changed
+Status: accepted (2026-11-27)
+Context: a review by six agents, each finding checked by a second one, confirmed 27 defects outside the paths
+the goldens exercise.
+Decision: all were fixed. Backend: per-thread device selection, release of device memory and handles, library
+discovery through PATH and distribution folders, the scan for more than 32 states (`selective_scan_wide`), a
+kernel-1 conv on the CPU. Model: config values written as floats or 0/1, malformed safetensors offsets, integer
+tensors reported as unexpected keys. Streaming: `stream()` overrides of 0, an empty batch. Live: a playback
+queue with a target depth (a stall no longer becomes permanent delay), a stopped device ends the session,
+cable choice by index or name. CLI and I/O: `inside` by whole path components, WAV-only output names, exit
+status 1 for a failed run, model downloads published only after their checksum, WAV files hound cannot read
+through and single bad packets no longer fatal, gapless trimming, the resample length as torchaudio computes it.
+Consequences: `tests/backend_parity.rs` runs every backend operation on random data, GPU against CPU and CPU
+against a plain reference, including the shapes the released checkpoints never use. The independent re-check
+of these fixes by a second set of agents was cut short and remains to be done.
+
+## ADR-013: The live loop picks its chunk from the load, and reports through events; a window on top
+Status: accepted (2026-11-27)
+Context: the first live run, with a game using 92% of the same GPU, needed 90% of real time: the microphone
+delivers 10 ms at a time, and a block of the model costs about the same whatever it holds (about 9 ms there,
+5 ms on an idle GPU). The user also asked for a window like a noise-suppression panel.
+Decision: the loop gathers one, two or four frames (10, 20 or 40 ms) before each step. It starts at 20 ms and
+every 2 s doubles the chunk when the load passed 75% or input was dropped, and halves it when the load is under
+30%; `--live-chunk-ms` pins it. The playback cushion is one chunk plus 30 ms and follows the chunk.
+`live::run` reports `LiveEvent`s (started, status) instead of printing; the command line prints them.
+`session::LiveSession` runs a session on its own thread behind start / poll / stop, and `voice-isolate-gui`
+(`gui.rs`, egui) is a window over it: input device, output device or "use as the Windows microphone",
+processor, look-ahead, start/stop, level meters, load and delay; Portuguese or English after the system
+language; the choices are remembered. Dropping the session joins its thread, so closing the window restores
+the microphone. `VOICE_ISOLATOR_GUI_SELFCHECK=<png>` opens the window without taking the focus, runs a
+session, saves a picture of the window and closes: the window's own end-to-end check.
+Consequences: under the game the session holds about 50% of real time in 20 ms chunks with no gaps; the delay
+is about 120 ms (43 ms of the model, the chunk, the cushion, the device buffers). The model is also found in a
+`models/` folder beside the program, since a window is started from anywhere.
+
+## ADR-014: What the second review changed
+Status: accepted (2026-11-27)
+Context: a second pass by five checkers, each with a skeptic, re-read the 27 fixes of ADR-012 and the code
+written after them. 23 fixes held, one was partial, and 13 new problems (11 distinct) were confirmed.
+Decision: all were fixed.
+- Live loop: at most one block of the model per step, and a stall is handled on the input side (when more
+  than two chunks plus 80 ms wait, everything but the newest chunk is dropped), so an overloaded processor
+  loses a little input instead of throwing away most of its output burst after burst. Dropped input is
+  "too slow" only at a load near or above real time, otherwise "uneven".
+- Start-up can be stopped: the stop flag is read after the model loads, before the devices open and before
+  the default microphone would be switched; a model download has a 30 s read timeout and ends when the flag
+  is set; the window's button cancels while starting.
+- A session whose thread dies (a lost GPU, device memory) reports "the session crashed" instead of leaving
+  the window in "running".
+- Microphone recovery: decided per role (still on the cable and its microphone present: restore; still on
+  the cable and its microphone not connected: keep the record; chosen by hand since: nothing). The record
+  names the cable it switched to, survives a session that could not undo it, and is carried over by the next
+  switch. The window recovers as it opens. A hidden top-level window hears WM_ENDSESSION and restores at
+  sign-out and shutdown, which a window program is not told any other way.
+- HIP libraries: the runtime, hiprtc and hipBLAS are taken from the one folder that ships hipBLAS and hiprtc;
+  when that folder has no runtime, the one rocBLAS already loaded is used, never the newest found on PATH.
+- Streaming: the attention buffers are reserved only once the clip count of the first push is accepted.
+- CLI and I/O: `inside` resolves links and `..` before walking the ancestors; a missing path is a usage error
+  (status 2) again; temporary download files of interrupted runs are removed after a day.
+`--live-input-file` feeds an audio file, looped at the pace of real time, instead of a microphone. With it the
+cable's recording was compared with the streaming render of the same file: correlation 1.00000.
+Consequences: the second pass's own fixes are covered by unit tests (the stall rule, the recovery plan, the
+record, the session-end window) and by the live runs in MAP.md; no third review has read them.
+
+## ADR-015: Optimisation by measured levers; what was kept
+Status: accepted (2026-11-28)
+Context: the GPU backend was optimised with the method of the inference-optimisation skill: ceilings first
+(`optimisation/THEORY.md`), then one change per experiment, control and candidate from one binary, the output
+checked against the goldens, every result written down (`optimisation/PLAN.md`, `optimisation/ledger.jsonl`).
+Decision: each change is a switch in `src/backend/levers.rs` (`VOICE_ISOLATOR_LEVERS=+name,-name`, `-all` for
+none). Three were accepted and are on by default:
+- `scan_states`: the Mamba scan of the band direction runs one thread per state (-9.5 % per 10 ms push).
+- `kernel_cache`: the code object hiprtc compiles is kept under the cache folder (`kernels/`), named by a
+  hash of the kernel source, the flags, the target, the GPU's name and the compiler file's path, size and
+  time, and stored with its SHA-256; a file that is cut off or altered is ignored and compiled again.
+- `overlap_startup`: the processor is prepared while another thread finds and verifies the model file. The
+  device's error is still the one reported first, and a device that fails stops a download in progress.
+Seven were rejected and stay in the code, off, so their result can be reproduced: `copy_kernel`,
+`small_linear` (judged on a microbenchmark only), `weight_layout`, `scan_states_time`, `banded_kernel`,
+`encoder_singles`, `values_singles`.
+`VOICE_ISOLATOR_PROFILE=1|2` prints the time per device operation and `VOICE_ISOLATOR_TIMING=1` the phases of
+start-up; neither is on in normal use.
+Consequences: a start is 173 ms shorter and a 10 ms block 9.5 % cheaper, with the same output (goldens, parity
+and batch tests on the GPU with the levers on and with all of them off). The rejected paths are code that the
+default tests do not run. The model-file checksum is still computed at every start; skipping it for an
+unchanged file was considered and not done, since it is the only check that the weights are the released ones.
+
+## ADR-016: The live mode's GPU use is a setting; the default is 40 ms chunks
+Status: accepted (2026-11-28)
+Context: a live session showed 52 % load in the window, against about 30 % for the GPU vendor's own noise
+suppression. The model runs once per chunk and most of a run's cost does not depend on the chunk's length
+(`optimisation/PLAN.md`); the loop used to pick the smallest chunk the load allowed, down to 10 ms. Measured
+too: a stream paced like a microphone costs about twice the back-to-back benchmark, because the card slows
+down while its average use is low, and keeping it awake does not help (E13). A product kernel of ours, the
+first step of a fused backend, lost to hipBLAS again (E12).
+Decision: `live::GpuUse` sets the floor of the chunk: `Responsive` (the old behaviour), `Balanced` (40 ms,
+the default) and `Economy` (80 ms, the model loaded with blocks of 8 frames). The loop still grows the chunk
+under load, never shrinks it below the floor. `--live-gpu-use responsive|balanced|economy` on the command
+line, "Uso da GPU" / "GPU use" in the window (kept in its settings file).
+Consequences: the default delay of a live session is 20 to 30 ms longer than before, and its load about a
+third lower (23 to 26 % instead of 34 to 41 %); economy reaches 19 to 20 % for 80 ms of chunk delay. The fused
+backend is not pursued: it would need a matrix-product kernel that beats hipBLAS on small matrices.
+
+## ADR-017: Two light engines beside the Voice Isolator
+Status: accepted (2026-11-28)
+Context: the goal was a live session on the integrated GPU. The Voice Isolator cannot run there (ADR-016,
+`optimisation/PLAN.md`): it needs 0.39 TFLOP/s and that card gives 0.2 to 0.3. What runs there is a model
+hundreds of times lighter, as AMD's own is. The user chose to add two.
+Decision: a live session runs one of three engines (`src/engine.rs`; `--live-engine`, "Modelo" in the window):
+- `voice-isolator`, as before, the default;
+- `dtln`: DTLN (MIT), 16 kHz, about a million parameters. Its network is written out in `src/dtln.rs`, once
+  for the CPU and once as seven kernels for a HIP GPU (the transform included, so a chunk is one upload, a
+  queue of kernels and one download). The weights are read from the two published ONNX files by a small
+  protobuf reader (`src/onnx.rs`). It runs on any processor, the integrated GPU included;
+- `deepfilternet`: DeepFilterNet3 (MIT or Apache-2.0), 48 kHz, through its authors' own Rust library and
+  `tract`. CPU only, one thread.
+The weights are downloaded from their projects at a fixed commit on first use and verified (`THIRD_PARTY.md`).
+The live loop no longer knows the model: it asks an engine for its sample rate, its step and a stream, and
+resamples to and from it. `GpuUse` is now a floor in milliseconds, since a step is 8 ms for DTLN.
+Checks: `tests/dtln.rs` runs the two published graphs with tract in the reference implementation's loop and
+compares (6e-7), and compares the GPU kernels with the CPU (5e-7 on both GPUs). DeepFilterNet3 is its authors'
+code and has no test of its own here beyond running.
+Consequences: the goal is met with DTLN on the integrated GPU: 8 % load in a live session (5 to 6 % in
+economy), against 275 % for the Voice Isolator there. The light engines suppress noise; they do not isolate a
+voice from other voices or music as the Voice Isolator does, and DTLN's output stops at 8 kHz. The binaries
+grew from 7.5 and 11 MB to 26 and 30 MB (tract).
+
+## ADR-018: A standalone installer (.msi)
+Status: accepted (2026-11-28)
+Context: the programs needed a cloned repository, a model download on first use and the AMD HIP SDK installed.
+An installer was asked for that carries all of it.
+Decision: `installer/build-msi.ps1` builds `VoiceIsolator-<version>-x64.msi` with nothing but Windows itself:
+the package database is written through the Windows Installer automation interface and the cabinets by
+`makecab.exe` (no WiX, nothing downloaded). It carries the two programs, the Voice Isolator's two models, the
+light engines' files, the open-source ROCm libraries the GPU backend loads (hiprtc, comgr, hipBLAS, rocBLAS
+with its kernels for every GPU family, hipBLASLt's entry library) and the licences. It installs for the
+current user without elevation into `%LOCALAPPDATA%\Programs\Voice Isolator`, adds a Start menu shortcut and
+the folder to the user's PATH, and removes an older version first.
+For this the programs look beside themselves before anywhere else: `rocm\` for the libraries (after
+`VOICE_ISOLATOR_HIP_PATH`, before `HIP_PATH`, `ROCM_PATH` and the SDK's usual folder) and `models\` for the
+light engines' files (the Voice Isolator's own models were already looked for there).
+Left out on purpose: the AMD graphics driver, which brings the HIP runtime (`amdhip64`), its own `amd_comgr`
+and the Visual C++ runtime that rocBLAS needs; and VB-CABLE, a third party's driver with its own installer
+and licence. Without a GPU the light engines still run on the CPU.
+Checks (on the machine it was built on): installed silently (exit 0, 1538 files, every file the size of its
+source, five of them by SHA-256); the product is registered; the shortcut, the PATH entry and the registry
+value are there. From the installed folder: the offline render is byte-identical to the development build's;
+live sessions run on the RX 7900 XT, with DTLN on the integrated GPU and the CPU, and with DeepFilterNet3;
+with an empty cache nothing is downloaded; the loaded ROCm libraries come from the install folder and the
+driver's from System32; the window runs a session and the cable carries the engine's render (1.00000).
+Consequences: the package is 588 MB (1.04 GB installed). It was tried on one machine, which has the HIP SDK
+installed as well: that the libraries in the package are enough on a machine without the SDK is shown by
+where they were loaded from, not by a clean machine. Removal and the upgrade from an older version were not
+exercised. The ROCm libraries are AMD's open-source ones under their own licences (`licenses\`); passing the
+package on to others is redistribution of those and of the models, under their terms.
