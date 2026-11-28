@@ -8,7 +8,7 @@
 
 use std::sync::atomic::AtomicBool;
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use crate::backend::Device;
 use crate::dfn::{self, DeepFilter};
@@ -16,6 +16,7 @@ use crate::dtln::{self, Dtln};
 use crate::isolator::{Mode, Options, VoiceIsolator};
 use crate::registry;
 use crate::streaming;
+use crate::windowed::{self, Windowed};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EngineKind {
@@ -65,6 +66,9 @@ pub struct EngineOptions {
     pub model: String,
     pub lookahead_frames: usize,
     pub block_frames: usize,
+    /// The Voice Isolator's offline model over a sliding window, instead of
+    /// its realtime model as a stream: the best isolation, a long delay.
+    pub offline_windows: bool,
 }
 
 impl Default for EngineOptions {
@@ -75,12 +79,15 @@ impl Default for EngineOptions {
             model: registry::REPO_ID.to_string(),
             lookahead_frames: 0,
             block_frames: Options::default().block_frames,
+            offline_windows: false,
         }
     }
 }
 
 pub enum Engine {
     VoiceIsolator(Box<VoiceIsolator>),
+    /// The Voice Isolator's offline model over a sliding window.
+    Windowed(Box<Windowed>),
     Dtln(Dtln),
     DeepFilterNet(Box<DeepFilter>),
 }
@@ -88,6 +95,7 @@ pub enum Engine {
 /// One stream of mono audio at the engine's sample rate.
 pub enum Stream<'a> {
     VoiceIsolator(Box<streaming::Stream<'a>>),
+    Windowed(Box<windowed::Stream<'a>>),
     Dtln(dtln::Stream),
     DeepFilterNet(Box<dfn::Stream>),
 }
@@ -96,7 +104,25 @@ impl Engine {
     /// Loads the engine's model (downloaded on first use); `cancel` ends a
     /// download in progress.
     pub fn load(opts: &EngineOptions, cancel: Option<&AtomicBool>) -> Result<Engine> {
+        if opts.offline_windows && opts.kind != EngineKind::VoiceIsolator {
+            bail!(
+                "the offline model over a sliding window is the Voice Isolator's; {} has one model",
+                opts.kind.name()
+            );
+        }
         Ok(match opts.kind {
+            EngineKind::VoiceIsolator if opts.offline_windows => {
+                let model = VoiceIsolator::load_cancellable(
+                    &opts.model,
+                    Options {
+                        device: opts.device.clone(),
+                        mode: Mode::Offline,
+                        ..Options::default()
+                    },
+                    cancel,
+                )?;
+                Engine::Windowed(Box::new(Windowed::new(model, windowed::LIVE)?))
+            }
             EngineKind::VoiceIsolator => {
                 Engine::VoiceIsolator(Box::new(VoiceIsolator::load_cancellable(
                     &opts.model,
@@ -128,7 +154,7 @@ impl Engine {
 
     pub fn kind(&self) -> EngineKind {
         match self {
-            Engine::VoiceIsolator(_) => EngineKind::VoiceIsolator,
+            Engine::VoiceIsolator(_) | Engine::Windowed(_) => EngineKind::VoiceIsolator,
             Engine::Dtln(_) => EngineKind::Dtln,
             Engine::DeepFilterNet(_) => EngineKind::DeepFilterNet,
         }
@@ -137,6 +163,7 @@ impl Engine {
     pub fn sample_rate(&self) -> usize {
         match self {
             Engine::VoiceIsolator(vi) => vi.sample_rate(),
+            Engine::Windowed(w) => w.sample_rate(),
             Engine::Dtln(_) => dtln::SAMPLE_RATE,
             Engine::DeepFilterNet(d) => d.sample_rate(),
         }
@@ -146,6 +173,7 @@ impl Engine {
     pub fn frame_samples(&self) -> usize {
         match self {
             Engine::VoiceIsolator(vi) => vi.model.config.hop_length,
+            Engine::Windowed(w) => w.model.model.config.hop_length,
             Engine::Dtln(_) => dtln::SHIFT,
             Engine::DeepFilterNet(d) => d.hop(),
         }
@@ -155,6 +183,8 @@ impl Engine {
     pub fn max_chunk_frames(&self) -> usize {
         match self {
             Engine::VoiceIsolator(vi) => vi.block_frames.max(1),
+            // a render gives a step, so a step is what is handed over
+            Engine::Windowed(w) => (w.step() / self.frame_samples()).max(1),
             // 80 ms: beyond that a chunk only adds delay
             Engine::Dtln(_) | Engine::DeepFilterNet(_) => {
                 (self.sample_rate() * 80 / 1000) / self.frame_samples()
@@ -166,6 +196,11 @@ impl Engine {
     pub fn processor(&self) -> String {
         match self {
             Engine::VoiceIsolator(vi) => vi.model.device.describe(),
+            Engine::Windowed(w) => format!(
+                "{}, offline model over {:.1} s windows",
+                w.model.model.device.describe(),
+                w.window() as f64 / w.sample_rate() as f64
+            ),
             Engine::Dtln(d) => match &d.device {
                 Device::Cpu => "cpu, one thread (DTLN)".to_string(),
                 gpu => format!("{}, DTLN", gpu.describe()),
@@ -181,6 +216,7 @@ impl Engine {
     pub fn warm_up(&self) -> Result<()> {
         match self {
             Engine::VoiceIsolator(vi) => vi.warm_up(),
+            Engine::Windowed(w) => w.warm_up(),
             Engine::Dtln(_) | Engine::DeepFilterNet(_) => {
                 // a quiet tone, not silence: DeepFilterNet skips silent frames
                 // and would leave its networks cold
@@ -200,6 +236,7 @@ impl Engine {
             Engine::VoiceIsolator(vi) => {
                 Stream::VoiceIsolator(Box::new(vi.stream(None, None, None, None, None)?))
             }
+            Engine::Windowed(w) => Stream::Windowed(Box::new(w.stream())),
             Engine::Dtln(d) => Stream::Dtln(d.stream()),
             Engine::DeepFilterNet(d) => Stream::DeepFilterNet(Box::new(d.stream())),
         })
@@ -212,6 +249,7 @@ impl Stream<'_> {
     pub fn latency_samples(&self) -> usize {
         match self {
             Stream::VoiceIsolator(s) => s.latency_samples(),
+            Stream::Windowed(s) => s.latency_samples(),
             Stream::Dtln(s) => s.latency_samples(),
             Stream::DeepFilterNet(s) => s.latency_samples(),
         }
@@ -220,6 +258,7 @@ impl Stream<'_> {
     pub fn push_mono(&mut self, samples: &[f32]) -> Result<Vec<f32>> {
         match self {
             Stream::VoiceIsolator(s) => s.push_mono(samples),
+            Stream::Windowed(s) => s.push(samples),
             Stream::Dtln(s) => s.push(samples),
             Stream::DeepFilterNet(s) => s.push(samples),
         }

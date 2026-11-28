@@ -24,6 +24,7 @@ Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`ru
 | window (new, ADR-013) | `gui.rs` (`voice-isolate-gui`), `session.rs` | done | headless draw tests; the self-check ran a session and saved a picture of it |
 | optimisation switches and profile (new, ADR-015) | `backend/levers.rs`, `backend/profile.rs`, `examples/bench_stream.rs`, `bench_offline.rs`, `hw_probe.rs` | done | `optimisation/ledger.jsonl`; goldens with the levers on and with `-all` |
 | light engines (new, ADR-017): DTLN, DeepFilterNet3 | `engine.rs`, `dtln.rs`, `onnx.rs`, `dfn.rs`, `kernels.hip::dtln_*` | done | `tests/dtln.rs` (against the published graphs run by tract, and GPU against CPU); live sessions on the integrated GPU and the CPU; cable recordings |
+| quality settings of a live session (new, ADR-021) | `live.rs::GpuUse`, `windowed.rs`, `engine.rs` | done | `tests/windowed.rs` (the stream against the whole-clip render), unit tests of the window's bookkeeping and of the playback queue, `examples/quality_probe.rs` (what each setting buys), sessions in the window and from the command line |
 | DeepFilterNet3 on a GPU (new, ADR-020) | `dfn_net.rs`, `dfn.rs`, `onnx.rs`, `kernels.hip::dfn_*`, `cpu.rs::dfn_*` | done | `tests/dfn.rs` (audio and estimate against the authors' library frame by frame, GPU against CPU, pieces of any size); a session in the window on the integrated GPU |
 | installer (new, ADR-018) | `installer/build-msi.ps1`, `installer/LEIA-ME.txt` | done | built (588 MB), installed and run from the installed folder: see ADR-018 |
 | `bench/`, `demo/`, notebook | none | out of scope (ADR-001) | |
@@ -73,6 +74,7 @@ costs about twice as much, which is why the live loop picks its chunk from the l
 | live session, DTLN on the integrated GPU (`--live-engine dtln --device rocm:1`, ADR-017) | 2 % of one CPU thread | 8 % load, 5 to 6 % in economy |
 | live session, DeepFilterNet3 (`--live-engine deepfilternet`) | 4 % of one CPU thread | 9.8 % of real time on the integrated GPU in a paced file run (12 to 13 % in short live sessions), 11.0 % on the RX 7900 XT (`--device rocm:N`, ADR-020): it works there and costs more than the CPU |
 | live session, `--live-gpu-use responsive` / `balanced` (default) / `economy` (ADR-016) | | load 34 to 41 % / 23 to 26 % / 19 to 20 %, in chunks of 20 / 40 / 80 ms |
+| live session, `--live-gpu-use quality` / `max-quality` (ADR-021) | | load 24 % with 20 ms of look-ahead / 35 % with the offline model over 1.6 s windows, about 0.8 s behind |
 
 ## Review (ADR-012, ADR-014)
 

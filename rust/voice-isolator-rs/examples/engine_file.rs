@@ -21,7 +21,14 @@ fn main() -> Result<()> {
             "usage: engine_file <engine> <device> <in> <out.wav> [chunk ms] [paced]"
         ));
     }
-    let kind = EngineKind::parse(&args[1]).ok_or_else(|| anyhow!("unknown engine {}", args[1]))?;
+    // "max-quality" is the Voice Isolator's offline model over a sliding window
+    let offline_windows = args[1] == "max-quality";
+    let name = if offline_windows {
+        "voice-isolator"
+    } else {
+        args[1].as_str()
+    };
+    let kind = EngineKind::parse(name).ok_or_else(|| anyhow!("unknown engine {}", args[1]))?;
     let chunk_ms: f64 = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(40.0);
     let paced = args.get(6).is_some_and(|s| s == "paced");
     let started = Instant::now();
@@ -30,6 +37,7 @@ fn main() -> Result<()> {
             kind,
             device: Some(args[2].clone()),
             block_frames: 8,
+            offline_windows,
             ..EngineOptions::default()
         },
         None,

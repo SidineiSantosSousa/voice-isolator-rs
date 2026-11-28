@@ -95,6 +95,14 @@ is a noise-suppressed microphone on the integrated GPU. DeepFilterNet3 runs ther
 CPU, which is where `auto` puts it: on a GPU its cost is the sixty small kernels of a frame, not the
 arithmetic.
 
+Two more values of `--live-gpu-use`, for the `voice-isolator` engine, spend delay on quality instead:
+`quality` adds 20 ms of look-ahead (0.3 dB on the measure below, the delay of a conversation), and
+`max-quality` runs the offline model over a sliding window of 1.6 s every 0.25 s (0.8 dB more, 35 % of an
+RX 7900 XT, about 0.8 s behind: for recording and streaming, not for a conversation). The measure is the
+scale-invariant signal-to-distortion ratio over 12 mixes of clean speech and the demo's backgrounds
+(`examples/quality_probe.rs`): 20.26 dB for the realtime model, 20.59 with `quality`, 21.41 with
+`max-quality`, 21.56 for the offline model given the whole clip.
+
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
 `economy` 80 ms chunks (19 to 20 %).

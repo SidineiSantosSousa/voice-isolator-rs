@@ -278,6 +278,48 @@ before it, the two affine halves of a GRU in one launch, the transposed
 convolution with the pointwise one after it). They would remove about a
 fifth of the launches.
 
+## Quality settings (2026-11-28, ADR-021)
+
+`examples/quality_probe.rs` on the RX 7900 XT: the two clean utterances
+under `demo/examples/sources`, three backgrounds (a noisy demo sample minus
+the voice the offline model finds in it), 0 and 5 dB, 12 mixes. Mean
+scale-invariant signal-to-distortion ratio against the clean speech; the
+noisy input is 2.36 dB.
+
+| Render | SI-SDR | Delay | Load |
+|---|---|---|---|
+| realtime model, no look-ahead (`balanced`) | 20.26 dB | 0.17 s | 26 % |
+| realtime model, 20 ms of look-ahead (`quality`) | 20.59 dB | 0.19 s | 24 % |
+| realtime model, 40 ms of look-ahead | 20.39 dB | 0.21 s | not run |
+| offline model, whole clip (not live) | 21.56 dB | | |
+| offline windows: past 1 s, ahead 0.35 s, step 0.25 s (`max-quality`) | 21.41 dB | 0.8 s | 35 % |
+| past 1 s, ahead 0.5 s, step 0.25 s | 21.42 dB | 0.9 s | 44 % * |
+| past 1 s, ahead 0.5 s, step 0.5 s | 21.44 dB | 1.2 s | 24 % * |
+| past 0.75 s, ahead 0.5 s, step 0.25 s | 21.36 dB | 0.9 s | 33 % * |
+| past 0.75 s, ahead 0.25 s, step 0.25 s | 21.25 dB | 0.6 s | 26 % * |
+| past 1.5 s, ahead 0.25 s, step 0.25 s | 21.34 dB | 0.7 s | 50 % * |
+| past 1.5 s, ahead 0.5 s, step 0.5 s | 21.42 dB | 1.2 s | 29 % * |
+| past 3 s, ahead 0.5 s, step 0.5 s | 21.41 dB | 1.3 s | 46 % * |
+| past 2 s, ahead 1 s, step 0.5 s | 21.44 dB | 1.7 s | 43 % * |
+| past 1.5 s, ahead 0.1 s, step 0.1 s | 20.44 dB | 0.3 s | 107 % * |
+
+\* the probe's own timing of a window, taken while other work shared the
+machine; the loads of the three settings are from paced runs alone
+(`examples/engine_file.rs`) and live sessions. Delays of the windows are
+the step, the look-ahead, the render and the playback cushion; those of the
+realtime model are what a live session reports.
+
+The look-ahead is what matters, up to about a third of a second: the window
+chosen is at or above the realtime model with look-ahead on every mix (0.0
+to 2.3 dB), the ones with 0.25 s ahead are below it on two to four of the
+twelve, and 0.1 s ahead is below it on half, at four times the work.
+More past than a second buys nothing. The mixes differ far more than the
+means suggest: on six of them the window chosen gains under 0.35 dB over the
+realtime model with look-ahead, on the other six 0.8 to 2.3 dB.
+
+Limits: one metric; speech limited to 8 kHz; backgrounds separated by the
+offline model itself, which may favour it; no listening test.
+
 ## The CPU backend (2026-11-28)
 
 The comparison with the original package (`benchmark/README.md`) showed the

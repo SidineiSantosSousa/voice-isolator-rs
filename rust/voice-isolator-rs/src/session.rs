@@ -50,8 +50,12 @@ impl LiveSession {
                     kind: settings.engine,
                     device: Some(settings.device.clone()),
                     model: settings.model.clone(),
-                    lookahead_frames: settings.lookahead_frames,
+                    lookahead_frames: settings
+                        .live
+                        .gpu_use
+                        .lookahead_frames(settings.lookahead_frames),
                     block_frames: settings.live.gpu_use.block_frames(),
+                    offline_windows: settings.live.gpu_use.offline_windows(),
                 };
                 // a stop requested while the model downloads or loads ends
                 // the session there, before any device is opened

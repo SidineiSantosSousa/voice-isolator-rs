@@ -341,3 +341,37 @@ as one kernel with a thread per hidden unit took 8.6 % back to back on the integ
 for the three kernels it replaced. So `auto` keeps this engine on the CPU, and the window says the CPU is
 where it is best. The binaries grew by 0.1 MB: the archive is read with `flate2` and `tar`, which the
 authors' library already brought in.
+
+## ADR-021: Two settings that spend delay on quality
+Status: accepted (2026-11-28)
+Context: "Uso da GPU" offered three trades of processor use for delay (ADR-016). A quality setting was asked
+for; of the two things it could mean the user chose both.
+Decision: `live::GpuUse` has two more values, for the Voice Isolator only (the light engines have one model
+and no look-ahead; the window greys them out there and the command line refuses them):
+- `Quality` ("Qualidade"): the realtime model in 40 ms chunks with 20 ms of look-ahead, whatever the
+  look-ahead row says. 20 and not 40, because 40 measured worse;
+- `MaxQuality` ("Máxima"): the offline model, which is the better of the two and is not a stream, over a
+  sliding window (`src/windowed.rs`, `Engine::Windowed`). Every 0.25 s it renders the last 1.6 s (1 s of
+  past, the step, 0.35 s after it) and keeps the step, blending 10 ms at each seam with what the render
+  before made of the same samples. The live loop is unchanged: it is handed 250 ms chunks.
+Checks: `examples/quality_probe.rs` mixes the two clean LibriSpeech utterances of the demo with three
+backgrounds taken from its noisy samples at 0 and 5 dB and scores each render against the clean speech
+(scale-invariant signal-to-distortion ratio, mean of 12 mixes, noisy input 2.4 dB): realtime 20.26 dB,
+with 20 ms of look-ahead 20.59, with 40 ms 20.39, the offline model over the whole clip 21.56, over the
+window chosen 21.41. The window is never below the realtime model with look-ahead (0.0 to 2.3 dB above it
+on the 12 mixes). With 0.25 s of look-ahead it was below it on two to four of them, and with 0.1 s on half;
+more look-ahead or more past gave at most 0.03 dB more, for more delay or more work.
+`tests/windowed.rs` checks the stream against the render of the whole clip (34 dB apart on the 3 s
+fixture, the noisy input 4 dB) and the bookkeeping with a render that changes nothing; the playback queue
+got a test for chunks longer than its slack. Both settings ran in the window and from the command line.
+Consequences: `Quality` costs what `Balanced` does (24 to 26 % of an RX 7900 XT) and 20 ms more delay, for
+0.3 dB. `MaxQuality` costs 35 % of that GPU and about 0.8 s of delay (0.25 s for the step to fill, 0.35 s
+of look-ahead, 85 ms of render, the playback cushion), for 0.8 dB more: a setting for recording and
+streaming, not for a conversation. The gains are real and small, and were measured with one metric on
+speech limited to 8 kHz (LibriSpeech is 16 kHz) over backgrounds that the offline model itself separated;
+nobody compared the settings by ear. The look-ahead row still offers 40 ms, which the measurement does not
+support.
+Testing these, the window's self-check put its test recording on the Windows microphone for the seconds it
+ran, since the saved choice was "use as the Windows microphone". A self-check fed from a file now plays
+into the cable and leaves the default microphone alone (`gui.rs::session_output`, with a unit test; not
+run in a window since).

@@ -90,6 +90,23 @@ fn processors() -> Vec<(String, String)> {
     list
 }
 
+/// Where a session plays, and whether it becomes the Windows microphone.
+/// A self-check fed from a file (`rehearsal`) never does: its audio is a
+/// test recording, and applications listening to the microphone must not
+/// get it. It plays into the cable and leaves the default microphone alone.
+fn session_output(
+    rehearsal: bool,
+    cable: Option<&str>,
+    as_microphone: bool,
+    output: &str,
+) -> (Option<String>, bool) {
+    match (as_microphone, rehearsal, cable) {
+        (true, true, Some(render)) => (Some(render.to_string()), false),
+        (true, _, _) => (None, true),
+        (false, _, _) => (Some(output.to_string()).filter(|s| !s.is_empty()), false),
+    }
+}
+
 /// A peak in [0, 1] as a meter position: -60 dB to 0 dB.
 fn meter(peak: f32) -> f32 {
     if peak <= 0.0 {
@@ -261,6 +278,16 @@ impl Gui {
 
     fn start(&mut self, ctx: &egui::Context) {
         self.save_settings();
+        let rehearsal = self
+            .self_check
+            .as_ref()
+            .is_some_and(|c| c.input_file.is_some());
+        let (output, as_microphone) = session_output(
+            rehearsal,
+            self.plain_cable().map(|(render, _)| render),
+            self.as_microphone,
+            &self.output,
+        );
         let settings = SessionSettings {
             model: registry::REPO_ID.to_string(),
             device: self
@@ -271,12 +298,8 @@ impl Gui {
             engine: self.engine,
             live: LiveOptions {
                 input: Some(self.input.clone()).filter(|s| !s.is_empty()),
-                output: if self.as_microphone {
-                    None
-                } else {
-                    Some(self.output.clone()).filter(|s| !s.is_empty())
-                },
-                as_microphone: self.as_microphone,
+                output,
+                as_microphone,
                 gpu_use: self.gpu_use,
                 input_file: self.self_check.as_ref().and_then(|c| c.input_file.clone()),
                 status_every: Duration::from_millis(200),
@@ -461,14 +484,22 @@ impl Gui {
                 ui.end_row();
 
                 ui.label(self.tr("Antecipação", "Look-ahead"));
-                ui.add_enabled_ui(editable && self.engine == EngineKind::VoiceIsolator, |ui| {
+                // the quality settings of the row below choose it themselves
+                let chosen_below = self.gpu_use.needs_voice_isolator();
+                let lookahead_open =
+                    editable && self.engine == EngineKind::VoiceIsolator && !chosen_below;
+                ui.add_enabled_ui(lookahead_open, |ui| {
                     ui.horizontal(|ui| {
+                        let mut shown = if self.gpu_use.offline_windows() {
+                            usize::MAX
+                        } else {
+                            self.gpu_use.lookahead_frames(self.lookahead)
+                        };
                         for frames in LOOKAHEADS {
-                            ui.selectable_value(
-                                &mut self.lookahead,
-                                frames,
-                                format!("{} ms", frames * 10),
-                            );
+                            ui.selectable_value(&mut shown, frames, format!("{} ms", frames * 10));
+                        }
+                        if !chosen_below {
+                            self.lookahead = shown;
                         }
                         ui.small(self.tr(
                             "mais = melhor qualidade, mais atraso",
@@ -487,6 +518,11 @@ impl Gui {
                 } else {
                     self.tr("Uso da CPU", "CPU use")
                 });
+                // the two that spend delay on quality are the Voice Isolator's
+                let voice_isolator = self.engine == EngineKind::VoiceIsolator;
+                if !voice_isolator && self.gpu_use.needs_voice_isolator() {
+                    self.gpu_use = GpuUse::default();
+                }
                 ui.add_enabled_ui(editable, |ui| {
                     ui.horizontal(|ui| {
                         for choice in GpuUse::ALL {
@@ -494,11 +530,37 @@ impl Gui {
                                 GpuUse::Responsive => self.tr("Menor atraso", "Least delay"),
                                 GpuUse::Balanced => self.tr("Equilibrado", "Balanced"),
                                 GpuUse::Economy => self.tr("Econômico", "Economy"),
+                                GpuUse::Quality => self.tr("Qualidade", "Quality"),
+                                GpuUse::MaxQuality => self.tr("Máxima", "Max quality"),
                             };
-                            ui.selectable_value(&mut self.gpu_use, choice, label);
+                            ui.add_enabled_ui(
+                                voice_isolator || !choice.needs_voice_isolator(),
+                                |ui| ui.selectable_value(&mut self.gpu_use, choice, label),
+                            );
                         }
-                        ui.small(self.tr("menos uso = mais atraso", "less use = more delay"));
                     });
+                });
+                ui.end_row();
+
+                ui.label("");
+                ui.small(match self.gpu_use {
+                    GpuUse::Responsive => self.tr(
+                        "blocos a partir de 10 ms: menos atraso, mais uso",
+                        "chunks from 10 ms: least delay, most use",
+                    ),
+                    GpuUse::Balanced => self.tr("blocos de 40 ms", "40 ms chunks"),
+                    GpuUse::Economy => self.tr(
+                        "blocos de 80 ms: menos uso, mais atraso",
+                        "80 ms chunks: least use, most delay",
+                    ),
+                    GpuUse::Quality => self.tr(
+                        "20 ms de antecipação: a melhor para uma conversa",
+                        "20 ms of look-ahead: the best for a conversation",
+                    ),
+                    GpuUse::MaxQuality => self.tr(
+                        "modelo offline: o melhor isolamento, ~0,8 s de atraso",
+                        "offline model: the best isolation, about 0.8 s of delay",
+                    ),
                 });
                 ui.end_row();
             });
@@ -800,7 +862,8 @@ struct SelfCheck {
     png: String,
     /// An audio file to feed instead of the microphone
     /// (`VOICE_ISOLATOR_GUI_SELFCHECK_INPUT`), so the check does not depend
-    /// on someone speaking.
+    /// on someone speaking. Such a session plays into the cable without
+    /// becoming the Windows microphone (`session_output`).
     input_file: Option<String>,
     /// Press the "switch to the light model" button when it appears
     /// (`VOICE_ISOLATOR_GUI_SELFCHECK_SWITCH`), and take the picture later.
@@ -912,6 +975,24 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_self_check_fed_from_a_file_leaves_the_microphone_alone() {
+        let cable = Some("CABLE Input");
+        // a session of the user's: the cable becomes the microphone
+        assert_eq!(session_output(false, cable, true, "Speakers"), (None, true));
+        // the self-check with a file: into the cable, the microphone untouched
+        assert_eq!(
+            session_output(true, cable, true, "Speakers"),
+            (Some("CABLE Input".to_string()), false)
+        );
+        // playing on a device is the same either way
+        assert_eq!(
+            session_output(true, cable, false, "Speakers"),
+            (Some("Speakers".to_string()), false)
+        );
+        assert_eq!(session_output(false, None, false, ""), (None, false));
+    }
 
     fn gui() -> Gui {
         let devices = AudioDevices {

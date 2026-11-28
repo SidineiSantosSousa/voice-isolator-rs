@@ -131,7 +131,10 @@ struct Args {
     /// Live mode: how much the processor is used. The model runs once per
     /// chunk of audio: responsive uses the smallest chunk the load allows (10
     /// ms and up, least delay), balanced 40 ms, economy 80 ms (least use).
-    #[arg(long, default_value = "balanced", value_parser = ["responsive", "balanced", "economy"])]
+    /// Two more, for the voice-isolator engine, spend delay on quality:
+    /// quality adds 20 ms of look-ahead (as --lookahead 2), and max-quality
+    /// runs the offline model over a sliding window, about 0.8 s behind.
+    #[arg(long, default_value = "balanced", value_parser = ["responsive", "balanced", "economy", "quality", "max-quality"])]
     live_gpu_use: String,
     /// Live mode: feed this audio file, looped at the pace of real time,
     /// instead of a microphone (to try a set-up without speaking).
@@ -433,7 +436,24 @@ fn run_live(args: &Args) -> Result<u8> {
     }
     let gpu_use = voice_isolator::live::GpuUse::parse(&args.live_gpu_use).unwrap_or_default();
     let kind = EngineKind::parse(&args.live_engine).unwrap_or_default();
+    if gpu_use.needs_voice_isolator() && kind != EngineKind::VoiceIsolator {
+        bail!(
+            "--live-gpu-use {} is for --live-engine voice-isolator: {} has one model and no look-ahead.",
+            gpu_use.name(),
+            kind.name()
+        );
+    }
     let engine = match kind {
+        EngineKind::VoiceIsolator if gpu_use.offline_windows() => Engine::load(
+            &EngineOptions {
+                kind,
+                device: args.device.clone(),
+                model: args.model.clone(),
+                offline_windows: true,
+                ..EngineOptions::default()
+            },
+            None,
+        )?,
         // the Voice Isolator takes every option of the command line
         EngineKind::VoiceIsolator => Engine::VoiceIsolator(Box::new(VoiceIsolator::load(
             &args.model,
@@ -441,7 +461,7 @@ fn run_live(args: &Args) -> Result<u8> {
                 device: args.device.clone(),
                 precision: args.precision.clone(),
                 mode: Mode::Streaming,
-                lookahead_frames: args.lookahead,
+                lookahead_frames: gpu_use.lookahead_frames(args.lookahead),
                 block_frames: args.block_frames.max(gpu_use.block_frames()),
                 cache_frames: None,
                 window_frames: args.window_frames,

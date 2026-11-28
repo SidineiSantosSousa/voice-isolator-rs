@@ -28,6 +28,7 @@ pub mod resample;
 pub mod session;
 pub mod streaming;
 pub mod weights;
+pub mod windowed;
 #[cfg(windows)]
 pub mod winmic;
 

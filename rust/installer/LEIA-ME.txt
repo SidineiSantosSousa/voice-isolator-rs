@@ -13,6 +13,9 @@ Como usar
                      na GPU integrada.
     DeepFilterNet3   leve, 48 kHz; mais barato na CPU, e roda tambem
                      em qualquer GPU AMD, inclusive na integrada.
+- Em "Uso da GPU", com o modelo Voice Isolator: "Qualidade" usa 20 ms de
+  antecipacao (serve para conversa); "Maxima" usa o modelo offline, com o
+  melhor isolamento e cerca de 0,8 s de atraso (para gravacao e transmissao).
 - Marque "Usar como microfone do Windows" e clique em Iniciar. Os aplicativos
   passam a gravar de "CABLE Output".
 - Na linha de comando: voice-isolate --help

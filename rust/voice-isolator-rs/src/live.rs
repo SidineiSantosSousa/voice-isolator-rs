@@ -57,9 +57,10 @@ const ADAPT_EVERY: Duration = Duration::from_secs(2);
 const GROW_ABOVE: f64 = 0.75;
 const SHRINK_BELOW: f64 = 0.30;
 
-/// How a session trades processor use for delay. The model runs once per
-/// chunk, and most of a run's cost does not depend on the chunk's length:
-/// 10 ms chunks keep a GPU about three times as busy as 40 ms ones.
+/// How a session trades processor use, delay and quality. The model runs
+/// once per chunk, and most of a run's cost does not depend on the chunk's
+/// length: 10 ms chunks keep a GPU about three times as busy as 40 ms ones.
+/// The last two are the Voice Isolator's alone, and spend delay on quality.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GpuUse {
     /// The smallest chunk the load allows, down to 10 ms: least delay.
@@ -69,18 +70,55 @@ pub enum GpuUse {
     Balanced,
     /// Chunks of 80 ms: least processor use, most delay.
     Economy,
+    /// Chunks of 40 ms and the look-ahead that isolates best: still a delay
+    /// a conversation bears.
+    Quality,
+    /// The offline model over a sliding window (`windowed.rs`): the best
+    /// isolation, most of a second of delay.
+    MaxQuality,
 }
 
+/// The look-ahead of `GpuUse::Quality`, in frames of 10 ms: the one the
+/// realtime model was made for. More did not measure better
+/// (`examples/quality_probe.rs`).
+pub const QUALITY_LOOKAHEAD_FRAMES: usize = 2;
+
 impl GpuUse {
-    pub const ALL: [GpuUse; 3] = [GpuUse::Responsive, GpuUse::Balanced, GpuUse::Economy];
+    pub const ALL: [GpuUse; 5] = [
+        GpuUse::Responsive,
+        GpuUse::Balanced,
+        GpuUse::Economy,
+        GpuUse::Quality,
+        GpuUse::MaxQuality,
+    ];
 
     /// The chunk never goes below this much audio.
     pub fn min_chunk_ms(self) -> f64 {
         match self {
             GpuUse::Responsive => 10.0,
-            GpuUse::Balanced => 40.0,
+            GpuUse::Balanced | GpuUse::Quality => 40.0,
             GpuUse::Economy => 80.0,
+            GpuUse::MaxQuality => 1000.0 * crate::windowed::LIVE.step,
         }
+    }
+
+    /// Whether the setting is the Voice Isolator's alone: the light engines
+    /// have one model and no look-ahead to choose.
+    pub fn needs_voice_isolator(self) -> bool {
+        matches!(self, GpuUse::Quality | GpuUse::MaxQuality)
+    }
+
+    /// The look-ahead a session runs with when `asked` is what was chosen.
+    pub fn lookahead_frames(self, asked: usize) -> usize {
+        match self {
+            GpuUse::Quality => QUALITY_LOOKAHEAD_FRAMES,
+            _ => asked,
+        }
+    }
+
+    /// Whether the offline model runs, over a sliding window.
+    pub fn offline_windows(self) -> bool {
+        self == GpuUse::MaxQuality
     }
 
     /// The `block_frames` (of 10 ms) the Voice Isolator must be loaded with
@@ -94,6 +132,8 @@ impl GpuUse {
             GpuUse::Responsive => "responsive",
             GpuUse::Balanced => "balanced",
             GpuUse::Economy => "economy",
+            GpuUse::Quality => "quality",
+            GpuUse::MaxQuality => "max-quality",
         }
     }
 
@@ -366,6 +406,9 @@ fn choose_cable(
 struct Playback {
     queue: VecDeque<f32>,
     primed: bool,
+    /// Whether anything was played yet: what is trimmed before that was
+    /// never due, and is not a loss.
+    played: bool,
 }
 
 /// Fills one playback buffer of `channels` interleaved channels from the queue.
@@ -382,6 +425,7 @@ fn fill<T: Copy>(
     let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
     if !p.primed && p.queue.len() >= prebuffer.load(Ordering::Relaxed) {
         p.primed = true;
+        p.played = true;
     }
     for frame in out.chunks_mut(channels) {
         let sample = if p.primed {
@@ -416,7 +460,9 @@ fn enqueue(p: &mut Playback, samples: Vec<f32>, prebuffer: usize, slack: usize) 
     if len > limit {
         let extra = len - prebuffer;
         p.queue.drain(..extra);
-        return extra;
+        // before the first sample is played this is the start-up settling
+        // on its cushion (chunks longer than the slack arrive two deep)
+        return if p.played { extra } else { 0 };
     }
     0
 }
@@ -640,6 +686,7 @@ pub fn run(
     let shared = Arc::new(Mutex::new(Playback {
         queue: VecDeque::new(),
         primed: false,
+        played: false,
     }));
     let underruns = Arc::new(AtomicUsize::new(0));
     let callbacks = Arc::new(AtomicUsize::new(0));
@@ -887,6 +934,7 @@ mod tests {
         Playback {
             queue: std::iter::repeat_n(0.0, queued).collect(),
             primed,
+            played: true,
         }
     }
 
@@ -909,6 +957,22 @@ mod tests {
         // drift past the high-water mark is trimmed back to the cushion
         let mut p = playback(prebuffer + slack, true);
         assert!(enqueue(&mut p, vec![0.0; 480], prebuffer, slack) > 0);
+        assert_eq!(p.queue.len(), prebuffer);
+    }
+
+    #[test]
+    fn a_start_with_long_chunks_is_not_a_loss() {
+        // 250 ms chunks at 48 kHz: the cushion is a chunk and 30 ms, so the
+        // queue is two chunks deep before anything plays, and settles on the
+        // cushion without that counting as dropped output
+        let (prebuffer, slack) = (13_440, 9_600);
+        let mut p = Playback {
+            queue: VecDeque::new(),
+            primed: false,
+            played: false,
+        };
+        assert_eq!(enqueue(&mut p, vec![0.0; 12_000], prebuffer, slack), 0);
+        assert_eq!(enqueue(&mut p, vec![0.0; 12_000], prebuffer, slack), 0);
         assert_eq!(p.queue.len(), prebuffer);
     }
 
@@ -946,7 +1010,21 @@ mod tests {
         assert_eq!(adapt(4, 4, 8, 0.90, false), 8);
         assert_eq!(adapt(8, 8, 8, 0.05, false), 8);
         assert_eq!(GpuUse::parse("economy"), Some(GpuUse::Economy));
+        assert_eq!(GpuUse::parse("max-quality"), Some(GpuUse::MaxQuality));
         assert_eq!(GpuUse::parse("fast"), None);
+        // the quality settings: a look-ahead of their own, or the other model
+        assert_eq!(
+            GpuUse::Quality.lookahead_frames(0),
+            QUALITY_LOOKAHEAD_FRAMES
+        );
+        assert_eq!(GpuUse::Balanced.lookahead_frames(4), 4);
+        assert!(GpuUse::MaxQuality.offline_windows() && !GpuUse::Quality.offline_windows());
+        assert!(
+            GpuUse::ALL
+                .iter()
+                .all(|g| g.needs_voice_isolator()
+                    == matches!(g, GpuUse::Quality | GpuUse::MaxQuality))
+        );
         assert!(GpuUse::ALL
             .iter()
             .all(|g| g.block_frames() as f64 * 10.0 >= g.min_chunk_ms()));
