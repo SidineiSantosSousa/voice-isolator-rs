@@ -311,3 +311,33 @@ without AVX2 may differ from one with it in the last bits; both are inside the g
 installer published as v1.0.0 was built before these changes: its GPU path is the same, its CPU path the
 slower one. v1.0.1 carries them; it was installed over 1.0.0 the way a double-click does (no switches: six
 seconds, nothing asked) and through `installer/test-upgrade.ps1`.
+
+## ADR-020: DeepFilterNet3 on a GPU
+Status: accepted (2026-11-28)
+Context: DeepFilterNet3 ran on the CPU only (ADR-017), through its authors' library and `tract`. The user
+asked for it on the integrated GPU, having been told it would probably cost more there than on the CPU.
+Decision: the three networks (encoder, ERB decoder, DF decoder) are written out in `src/dfn_net.rs` from the
+published graphs, over six operations that exist on both backends (`dfn_conv`, `dfn_convt`, `dfn_grouped`,
+`dfn_affine`, `dfn_gru_cell`, `dfn_swap`: plain loops in `cpu.rs`, kernels in `kernels.hip`). The weights are
+read from the three ONNX files of the published archive by `onnx.rs`, which now also reads the tensors of
+`Constant` nodes (where the exporter put the GRU weights). Around the networks `src/dfn.rs` repeats the steps
+of the library's `DfTract::process` with the library's own transform, features and band gains (`df::DFState`):
+the skipping of silent frames, the two rolling spectra, the choice of stages from the signal-to-noise
+estimate, the deep filter over five frames. A decoder that a frame skips keeps its state, as in the library.
+`--device cpu` (and `auto`, for this engine) still runs the authors' library; a GPU named by `--device`, or
+chosen in the window, runs the new path. This amends ADR-017, which said CPU only.
+Checks: `tests/dfn.rs` runs six seconds that reach every path (394 frames silenced, 131 with gains and
+filter, 58 with gains only, 17 untouched) through the library and through the new networks on the CPU: the
+audio agrees to 3.4e-7 and the estimate to 6.5e-5 dB, frame by frame. The GPU agrees with the CPU to 8.9e-8
+on both GPUs. Sessions in the window and from the command line ran on the integrated GPU, at 12 to
+13 % load in their first seconds.
+Consequences: it runs on the integrated GPU with room to spare, and it costs more than on the CPU, as
+expected. On `sample_14.wav` in 40 ms chunks at the pace of a microphone: 9.8 % of real time on the
+integrated GPU (8.0 % in 80 ms chunks; 11.0 % on the RX 7900 XT) against 3.8 % on the CPU. Windows shows
+7.6 % of the integrated GPU for it (DTLN there: 6.5 %), and the process spends 18.6 % of one core driving
+it, against 5.3 % of one core for the whole CPU path. The cost is the number of kernels, about sixty a
+frame, not the arithmetic: the two GPUs take the same time. One fusion was tried and rejected: a GRU step
+as one kernel with a thread per hidden unit took 8.6 % back to back on the integrated GPU against 6.5 %
+for the three kernels it replaced. So `auto` keeps this engine on the CPU, and the window says the CPU is
+where it is best. The binaries grew by 0.1 MB: the archive is read with `flate2` and `tar`, which the
+authors' library already brought in.

@@ -248,6 +248,8 @@ published graphs.
 | DTLN, RX 7900 XT | 2.0 % | not run | not run |
 | DTLN, CPU (one thread) | 1.2 % | 2 % | not run |
 | DeepFilterNet3, CPU (one thread) | 3.2 % | 4 % | not run |
+| DeepFilterNet3, integrated GPU (ADR-020) | 6.5 % | 9.8 % (GPU engines 7.6 %) | 8.0 % |
+| DeepFilterNet3, RX 7900 XT (ADR-020) | 6.0 % | 11.0 % | not run |
 
 What the cable carries is what the engine renders: a recording of the
 cable's other end correlates 1.00000 with the file render, for DTLN on the
@@ -256,6 +258,25 @@ renders correlate 0.996 and 0.997 with the Voice Isolator's, the noisy input
 0.920: on that clip (one voice over noise) they do the same job. No
 measurement was made on the material where they are expected to fall short
 (music, several voices), and nobody compared them by ear.
+
+### DeepFilterNet3 on a GPU (2026-11-28, ADR-020)
+
+Asked for after the table above was first written. A frame of 10 ms is about
+sixty kernels, two uploads and two downloads (one after the encoder, for the
+estimate that decides which decoders run), and the two GPUs take the same
+time over them: the cost is launches, not arithmetic. The process spends
+18.6 % of one core driving the integrated GPU (DTLN there: 10.8 %), against
+5.3 % of one core for DeepFilterNet3 wholly on the CPU. With 10 ms chunks at
+the pace of a microphone the integrated GPU takes 24.8 % of real time.
+
+| Experiment | Result | Verdict |
+|---|---|---|
+| A GRU step as one kernel, a thread per hidden unit (six sums a thread) instead of two affine kernels and a cell | 8.6 % back to back on the integrated GPU against 6.5 %, three runs each; 13.6 % against 9.8 % paced | rejected: ten launches fewer a frame, but 256 threads with six strided walks each are slower there than 1536 threads with one |
+
+Not tried: fusions that keep the width (an addition folded into the kernel
+before it, the two affine halves of a GRU in one launch, the transposed
+convolution with the pointwise one after it). They would remove about a
+fifth of the launches.
 
 ## The CPU backend (2026-11-28)
 

@@ -793,3 +793,268 @@ impl Device {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// DeepFilterNet3's operations (`dfn_net.rs`): the same six on either backend.
+
+/// What follows a layer's sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DfnAct {
+    None,
+    Relu,
+    Sigmoid,
+    Tanh,
+}
+
+/// A convolution over frequency and over the last `kt` frames: `out`
+/// channels from `groups` groups of `inp_g`, `kf` taps over frequency
+/// (padded by (kf - 1) / 2) at `stride`, on frames of `fin` bins.
+#[derive(Clone, Copy, Debug)]
+pub struct DfnConv {
+    pub out: usize,
+    pub inp_g: usize,
+    pub groups: usize,
+    pub kt: usize,
+    pub kf: usize,
+    pub stride: usize,
+    pub fin: usize,
+    pub act: DfnAct,
+}
+
+impl DfnConv {
+    /// Bins of an output frame.
+    pub fn fout(&self) -> usize {
+        (self.fin + 2 * ((self.kf - 1) / 2) - self.kf) / self.stride + 1
+    }
+
+    /// Values of the `kt` input frames.
+    pub fn input_len(&self) -> usize {
+        self.kt * self.inp_g * self.groups * self.fin
+    }
+
+    pub fn weight_len(&self) -> usize {
+        self.out * self.inp_g * self.kt * self.kf
+    }
+}
+
+impl Device {
+    /// `y[yoff..]` = the convolution `s` of the `kt` frames at `x[xoff..]`,
+    /// of which slot `t0` is the oldest; `w` is [out, inp_g, kt, kf].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dfn_conv(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        t0: usize,
+        w: &Tensor,
+        b: Option<&Tensor>,
+        s: DfnConv,
+        y: &mut Tensor,
+        yoff: usize,
+    ) {
+        let (frames, n) = (s.input_len(), s.out * s.fout());
+        assert!(
+            xoff + frames <= x.len
+                && yoff + n <= y.len
+                && w.len == s.weight_len()
+                && b.is_none_or(|b| b.len == s.out)
+                && s.out.is_multiple_of(s.groups)
+                && t0 < s.kt,
+            "dfn_conv operands do not match the layer"
+        );
+        match self {
+            Device::Cpu => cpu::dfn_conv(
+                &x.cpu()[xoff..xoff + frames],
+                t0,
+                w.cpu(),
+                b.map(|b| b.cpu()),
+                s,
+                &mut y.cpu_mut()[yoff..yoff + n],
+            ),
+            Device::Hip(h) => {
+                use hip::KernelArg as A;
+                h.kernel(
+                    "dfn_conv",
+                    n,
+                    &[
+                        A::Tensor(x),
+                        A::Offset(xoff),
+                        A::Int(t0),
+                        A::Tensor(w),
+                        b.map_or(A::Null, A::Tensor),
+                        A::Tensor(y),
+                        A::Offset(yoff),
+                        A::Int(s.out),
+                        A::Int(s.inp_g),
+                        A::Int(s.groups),
+                        A::Int(s.kt),
+                        A::Int(s.kf),
+                        A::Int(s.stride),
+                        A::Int(s.fin),
+                        A::Int(s.fout()),
+                        A::Int(s.act as usize),
+                    ],
+                )
+            }
+        }
+    }
+
+    /// The depthwise transposed convolution that doubles the bins:
+    /// [ch, fin] to [ch, 2 * fin], with `w` [ch, 3].
+    pub fn dfn_convt(&self, x: &Tensor, w: &Tensor, ch: usize, fin: usize, y: &mut Tensor) {
+        assert!(
+            x.len >= ch * fin && w.len == ch * 3 && y.len >= 2 * ch * fin,
+            "dfn_convt operands do not match the layer"
+        );
+        match self {
+            Device::Cpu => cpu::dfn_convt(x.cpu(), w.cpu(), ch, fin, y.cpu_mut()),
+            Device::Hip(h) => {
+                use hip::KernelArg as A;
+                h.kernel(
+                    "dfn_convt",
+                    2 * ch * fin,
+                    &[
+                        A::Tensor(x),
+                        A::Tensor(w),
+                        A::Tensor(y),
+                        A::Int(ch),
+                        A::Int(fin),
+                    ],
+                )
+            }
+        }
+    }
+
+    /// A linear layer in groups: `y[yoff..]` [groups, out] from `x[xoff..]`
+    /// [groups, inp], with `w` [groups, inp, out].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dfn_grouped(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        w: &Tensor,
+        groups: usize,
+        inp: usize,
+        out: usize,
+        act: DfnAct,
+        y: &mut Tensor,
+        yoff: usize,
+    ) {
+        assert!(
+            xoff + groups * inp <= x.len
+                && w.len == groups * inp * out
+                && yoff + groups * out <= y.len,
+            "dfn_grouped operands do not match the layer"
+        );
+        match self {
+            Device::Cpu => cpu::dfn_grouped(
+                &x.cpu()[xoff..xoff + groups * inp],
+                w.cpu(),
+                groups,
+                inp,
+                out,
+                act,
+                &mut y.cpu_mut()[yoff..yoff + groups * out],
+            ),
+            Device::Hip(h) => {
+                use hip::KernelArg as A;
+                h.kernel(
+                    "dfn_grouped",
+                    groups * out,
+                    &[
+                        A::Tensor(x),
+                        A::Offset(xoff),
+                        A::Tensor(w),
+                        A::Tensor(y),
+                        A::Offset(yoff),
+                        A::Int(groups),
+                        A::Int(inp),
+                        A::Int(out),
+                        A::Int(act as usize),
+                    ],
+                )
+            }
+        }
+    }
+
+    /// `y[yoff..]` = w * `x[xoff..]` + b, with `w` stored [inp, out].
+    #[allow(clippy::too_many_arguments)]
+    pub fn dfn_affine(
+        &self,
+        x: &Tensor,
+        xoff: usize,
+        w: &Tensor,
+        b: &Tensor,
+        inp: usize,
+        out: usize,
+        y: &mut Tensor,
+        yoff: usize,
+    ) {
+        assert!(
+            xoff + inp <= x.len && w.len == inp * out && b.len == out && yoff + out <= y.len,
+            "dfn_affine operands do not match the layer"
+        );
+        match self {
+            Device::Cpu => cpu::dfn_affine(
+                &x.cpu()[xoff..xoff + inp],
+                w.cpu(),
+                b.cpu(),
+                inp,
+                out,
+                &mut y.cpu_mut()[yoff..yoff + out],
+            ),
+            Device::Hip(h) => {
+                use hip::KernelArg as A;
+                h.kernel(
+                    "dfn_affine",
+                    out,
+                    &[
+                        A::Tensor(x),
+                        A::Offset(xoff),
+                        A::Tensor(w),
+                        A::Tensor(b),
+                        A::Tensor(y),
+                        A::Offset(yoff),
+                        A::Int(inp),
+                        A::Int(out),
+                    ],
+                )
+            }
+        }
+    }
+
+    /// The GRU update of `h` from its two affine halves (3 * hidden each).
+    pub fn dfn_gru_cell(&self, gx: &Tensor, gh: &Tensor, h: &mut Tensor, hidden: usize) {
+        assert!(
+            gx.len >= 3 * hidden && gh.len >= 3 * hidden && h.len >= hidden,
+            "dfn_gru_cell operands do not match the layer"
+        );
+        match self {
+            Device::Cpu => cpu::dfn_gru_cell(gx.cpu(), gh.cpu(), h.cpu_mut(), hidden),
+            Device::Hip(h_) => {
+                use hip::KernelArg as A;
+                h_.kernel(
+                    "dfn_gru_cell",
+                    hidden,
+                    &[A::Tensor(gx), A::Tensor(gh), A::Tensor(h), A::Int(hidden)],
+                )
+            }
+        }
+    }
+
+    /// `y` [b, a] = `x` [a, b] transposed.
+    pub fn dfn_swap(&self, x: &Tensor, a: usize, b: usize, y: &mut Tensor) {
+        assert!(x.len >= a * b && y.len >= a * b, "dfn_swap out of range");
+        match self {
+            Device::Cpu => cpu::dfn_swap(x.cpu(), y.cpu_mut(), a, b),
+            Device::Hip(h) => {
+                use hip::KernelArg as A;
+                h.kernel(
+                    "dfn_swap",
+                    a * b,
+                    &[A::Tensor(x), A::Tensor(y), A::Int(a), A::Int(b)],
+                )
+            }
+        }
+    }
+}

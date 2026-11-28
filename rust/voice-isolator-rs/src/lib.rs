@@ -15,6 +15,7 @@ pub mod backend;
 pub mod bands;
 pub mod config;
 pub mod dfn;
+pub mod dfn_net;
 pub mod dsp;
 pub mod dtln;
 pub mod engine;

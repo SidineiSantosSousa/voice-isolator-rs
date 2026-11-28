@@ -86,11 +86,14 @@ voice-isolate in_dir/ out_dir/ --device rocm --num-shards 2 --shard 0
 | --- | --- | --- | --- |
 | `voice-isolator` (default) | this project's model: 48 kHz, isolates the voice from noise, music and other voices | a fast GPU | 23 to 26 % of an RX 7900 XT |
 | `dtln` | DTLN, a light noise suppressor: 16 kHz (the voice up to 8 kHz) | any processor, an integrated GPU included | 8 % of the Radeon of a Ryzen 7 7800X3D, 2 % of one CPU thread |
-| `deepfilternet` | DeepFilterNet3, a light noise suppressor: 48 kHz | the CPU, one thread | 4 % of one thread |
+| `deepfilternet` | DeepFilterNet3, a light noise suppressor: 48 kHz | the CPU, one thread; a GPU when `--device` names one, an integrated GPU included | 4 % of one CPU thread; 10 to 13 % of real time on the Radeon of a Ryzen 7 7800X3D |
 
 The two light engines are other projects' models, downloaded from them on first use
 ([`../THIRD_PARTY.md`](../THIRD_PARTY.md)). `voice-isolate --live --live-engine dtln --device rocm:1 --as-microphone`
-is a noise-suppressed microphone on the integrated GPU.
+is a noise-suppressed microphone on the integrated GPU. DeepFilterNet3 runs there too
+(`--live-engine deepfilternet --device rocm:1`), with the same audio as on the CPU, but it is cheaper on the
+CPU, which is where `auto` puts it: on a GPU its cost is the sixty small kernels of a frame, not the
+arithmetic.
 
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),

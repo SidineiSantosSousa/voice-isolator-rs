@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 
-use super::{Gemm, MambaDims, Mask, Mat, QkvSplit, Tensor};
+use super::{DfnAct, DfnConv, Gemm, MambaDims, Mask, Mat, QkvSplit, Tensor};
 
 #[derive(Clone, Copy)]
 struct SendPtr(*mut f32);
@@ -867,4 +867,130 @@ pub fn compact(
                 }
             }
         });
+}
+
+// ---------------------------------------------------------------------------
+// DeepFilterNet3's operations (`dfn_net.rs`), as plain loops: the reference
+// the GPU kernels of the same names are checked against. One frame is a few
+// million products, so nothing here is parallel.
+
+fn dfn_act(v: f32, act: DfnAct) -> f32 {
+    match act {
+        DfnAct::None => v,
+        DfnAct::Relu => v.max(0.0),
+        DfnAct::Sigmoid => 1.0 / (1.0 + (-v).exp()),
+        DfnAct::Tanh => v.tanh(),
+    }
+}
+
+/// See `kernels.hip`: `dfn_conv`.
+pub fn dfn_conv(x: &[f32], t0: usize, w: &[f32], b: Option<&[f32]>, s: DfnConv, y: &mut [f32]) {
+    let fout = s.fout();
+    let pad = (s.kf - 1) / 2;
+    let frame = s.inp_g * s.groups * s.fin;
+    let out_g = s.out / s.groups;
+    for o in 0..s.out {
+        let g = o / out_g;
+        for f in 0..fout {
+            let mut acc = b.map_or(0.0, |b| b[o]);
+            for t in 0..s.kt {
+                let xs = &x[((t0 + t) % s.kt) * frame..][..frame];
+                for ci in 0..s.inp_g {
+                    let xc = &xs[(g * s.inp_g + ci) * s.fin..][..s.fin];
+                    let wr = &w[((o * s.inp_g + ci) * s.kt + t) * s.kf..][..s.kf];
+                    for (k, wv) in wr.iter().enumerate() {
+                        let p = (f * s.stride + k) as isize - pad as isize;
+                        if p >= 0 && (p as usize) < s.fin {
+                            acc += wv * xc[p as usize];
+                        }
+                    }
+                }
+            }
+            y[o * fout + f] = dfn_act(acc, s.act);
+        }
+    }
+}
+
+/// See `kernels.hip`: `dfn_convt`.
+pub fn dfn_convt(x: &[f32], w: &[f32], ch: usize, fin: usize, y: &mut [f32]) {
+    let fout = 2 * fin;
+    for c in 0..ch {
+        for j in 0..fout {
+            let mut acc = 0f32;
+            for k in 0..3 {
+                let n = j as isize + 1 - k as isize;
+                if n >= 0 && n % 2 == 0 && ((n / 2) as usize) < fin {
+                    acc += w[c * 3 + k] * x[c * fin + (n / 2) as usize];
+                }
+            }
+            y[c * fout + j] = acc;
+        }
+    }
+}
+
+/// See `kernels.hip`: `dfn_grouped`.
+pub fn dfn_grouped(
+    x: &[f32],
+    w: &[f32],
+    groups: usize,
+    inp: usize,
+    out: usize,
+    act: DfnAct,
+    y: &mut [f32],
+) {
+    for g in 0..groups {
+        let xg = &x[g * inp..(g + 1) * inp];
+        let wg = &w[g * inp * out..(g + 1) * inp * out];
+        for h in 0..out {
+            let (mut a0, mut a1) = (0f32, 0f32);
+            let mut j = 0;
+            while j + 1 < inp {
+                a0 += xg[j] * wg[j * out + h];
+                a1 += xg[j + 1] * wg[(j + 1) * out + h];
+                j += 2;
+            }
+            if j < inp {
+                a0 += xg[j] * wg[j * out + h];
+            }
+            y[g * out + h] = dfn_act(a0 + a1, act);
+        }
+    }
+}
+
+/// See `kernels.hip`: `dfn_affine` (the sum in `dtln_column`'s order).
+pub fn dfn_affine(x: &[f32], w: &[f32], b: &[f32], inp: usize, out: usize, y: &mut [f32]) {
+    for o in 0..out {
+        let mut a = [0f32; 4];
+        let mut j = 0;
+        while j + 3 < inp {
+            for (u, lane) in a.iter_mut().enumerate() {
+                *lane += w[(j + u) * out + o] * x[j + u];
+            }
+            j += 4;
+        }
+        while j < inp {
+            a[0] += w[j * out + o] * x[j];
+            j += 1;
+        }
+        y[o] = b[o] + ((a[0] + a[1]) + (a[2] + a[3]));
+    }
+}
+
+/// See `kernels.hip`: `dfn_gru_cell`.
+pub fn dfn_gru_cell(gx: &[f32], gh: &[f32], h: &mut [f32], hidden: usize) {
+    for u in 0..hidden {
+        let z = 1.0 / (1.0 + (-(gx[u] + gh[u])).exp());
+        let r = 1.0 / (1.0 + (-(gx[hidden + u] + gh[hidden + u])).exp());
+        let n = (gx[2 * hidden + u] + r * gh[2 * hidden + u]).tanh();
+        h[u] = (1.0 - z) * n + z * h[u];
+    }
+}
+
+/// [a, b] to [b, a].
+pub fn dfn_swap(x: &[f32], y: &mut [f32], a: usize, b: usize) {
+    for p in 0..a {
+        for q in 0..b {
+            y[q * a + p] = x[p * b + q];
+        }
+    }
 }

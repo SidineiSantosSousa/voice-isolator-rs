@@ -1,9 +1,10 @@
 //! The stored tensors of an ONNX file, read by name.
 //!
 //! An ONNX file is a protobuf message; this walks just enough of it to reach
-//! the weights (`ModelProto.graph.initializer`), which is all the DTLN engine
-//! needs: its network is written out in `dtln.rs`, not interpreted from the
-//! graph.
+//! the weights (`ModelProto.graph.initializer`, and the tensors of `Constant`
+//! nodes, where some exporters put them), which is all the light engines
+//! need: their networks are written out in `dtln.rs` and `dfn_net.rs`, not
+//! interpreted from the graph.
 
 use std::collections::HashMap;
 
@@ -135,9 +136,45 @@ fn tensor(bytes: &[u8]) -> Result<Option<(String, Initializer)>> {
     Ok(Some((name, Initializer { dims, data })))
 }
 
-/// The float tensors stored in an ONNX model, by name.
-pub fn initializers(file: &[u8]) -> Result<HashMap<String, Initializer>> {
+/// `NodeProto`: output = 2, op_type = 4, attribute = 5; of a `Constant` node,
+/// the float tensor of its `value` attribute (`AttributeProto`: name = 1,
+/// t = 5) under the name of the node's output.
+fn constant(bytes: &[u8]) -> Result<Option<(String, Initializer)>> {
+    let mut r = Reader::new(bytes);
+    let (mut output, mut op, mut found) = (String::new(), &[][..], None);
+    while let Some((number, value)) = r.field()? {
+        match (number, value) {
+            (2, Value::Bytes(n)) => output = String::from_utf8_lossy(n).into_owned(),
+            (4, Value::Bytes(o)) => op = o,
+            (5, Value::Bytes(attribute)) => {
+                let mut a = Reader::new(attribute);
+                let (mut name, mut t) = (&[][..], None);
+                while let Some((number, value)) = a.field()? {
+                    match (number, value) {
+                        (1, Value::Bytes(n)) => name = n,
+                        (5, Value::Bytes(b)) => t = Some(b),
+                        _ => {}
+                    }
+                }
+                if name == b"value" {
+                    found = t;
+                }
+            }
+            _ => {}
+        }
+    }
+    if op != b"Constant" {
+        return Ok(None);
+    }
+    Ok(match found {
+        Some(t) => tensor(t)?.map(|(_, init)| (output, init)),
+        None => None,
+    })
+}
+
+fn stored(file: &[u8], constants: bool) -> Result<HashMap<String, Initializer>> {
     const GRAPH: u64 = 7;
+    const NODE: u64 = 1;
     const INITIALIZER: u64 = 5;
     let mut out = HashMap::new();
     let mut model = Reader::new(file);
@@ -147,14 +184,28 @@ pub fn initializers(file: &[u8]) -> Result<HashMap<String, Initializer>> {
         };
         let mut g = Reader::new(graph);
         while let Some((number, value)) = g.field()? {
-            if let (INITIALIZER, Value::Bytes(t)) = (number, value) {
-                if let Some((name, init)) = tensor(t)? {
-                    out.insert(name, init);
-                }
+            let found = match (number, value) {
+                (INITIALIZER, Value::Bytes(t)) => tensor(t)?,
+                (NODE, Value::Bytes(n)) if constants => constant(n)?,
+                _ => None,
+            };
+            if let Some((name, init)) = found {
+                out.insert(name, init);
             }
         }
     }
     Ok(out)
+}
+
+/// The float tensors stored in an ONNX model, by name.
+pub fn initializers(file: &[u8]) -> Result<HashMap<String, Initializer>> {
+    stored(file, false)
+}
+
+/// The initializers and, under the name of each node's output, the float
+/// tensors of the graph's `Constant` nodes.
+pub fn tensors(file: &[u8]) -> Result<HashMap<String, Initializer>> {
+    stored(file, true)
 }
 
 #[cfg(test)]
@@ -225,6 +276,38 @@ mod tests {
         assert_eq!(found["w"].dims, vec![2, 3]);
         assert_eq!(found["w"].data, vec![1., 2., 3., 4., 5., 6.]);
         assert_eq!(found["b"].data.len(), 300);
+    }
+
+    #[test]
+    fn the_tensor_of_a_constant_node_is_read_under_its_output_name() {
+        let mut attribute = vec![];
+        bytes_field(1, b"value", &mut attribute);
+        bytes_field(
+            5,
+            &tensor_proto("", &[2], &[7., 8.], true, 1),
+            &mut attribute,
+        );
+        let mut node = vec![];
+        bytes_field(2, b"/gru/Constant_output_0", &mut node);
+        bytes_field(4, b"Constant", &mut node);
+        bytes_field(5, &attribute, &mut node);
+        // a node of another kind with a tensor attribute is not a weight
+        let mut other = vec![];
+        bytes_field(2, b"shape", &mut other);
+        bytes_field(4, b"ConstantOfShape", &mut other);
+        bytes_field(5, &attribute, &mut other);
+        let mut graph = vec![];
+        bytes_field(1, &node, &mut graph);
+        bytes_field(1, &other, &mut graph);
+        bytes_field(5, &tensor_proto("w", &[1], &[1.], true, 1), &mut graph);
+        let mut model = vec![];
+        bytes_field(7, &graph, &mut model);
+
+        let found = tensors(&model).unwrap();
+
+        assert_eq!(found.len(), 2);
+        assert_eq!(found["/gru/Constant_output_0"].data, vec![7., 8.]);
+        assert_eq!(initializers(&model).unwrap().len(), 1);
     }
 
     #[test]

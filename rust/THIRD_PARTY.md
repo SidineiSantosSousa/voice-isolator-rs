@@ -11,8 +11,8 @@ against a SHA-256, and kept in the cache folder (`src/registry.rs`,
 | What | Project | Licence | How it is used |
 |---|---|---|---|
 | DTLN weights (`model_1.onnx`, `model_2.onnx`) | [breizhn/DTLN](https://github.com/breizhn/DTLN), commit `1de1f15a`, Nils L. Westhausen | MIT | downloaded on first use; the network itself is written in `src/dtln.rs` and `src/backend/kernels.hip` from the published description and graphs |
-| DeepFilterNet3 model (`DeepFilterNet3_onnx.tar.gz`) | [Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet), tag `v0.5.6`, Hendrik Schröter | MIT or Apache-2.0 | downloaded on first use |
-| `deep_filter` (libDF) 0.5.6 | the same repository | MIT or Apache-2.0 | a Cargo dependency, compiled into the binaries: runs DeepFilterNet3 |
+| DeepFilterNet3 model (`DeepFilterNet3_onnx.tar.gz`) | [Rikorose/DeepFilterNet](https://github.com/Rikorose/DeepFilterNet), tag `v0.5.6`, Hendrik Schröter | MIT or Apache-2.0 | downloaded on first use; for a GPU the three networks are written in `src/dfn_net.rs` and `src/backend/kernels.hip` from the published graphs |
+| `deep_filter` (libDF) 0.5.6 | the same repository | MIT or Apache-2.0 | a Cargo dependency, compiled into the binaries: runs DeepFilterNet3 on the CPU; on a GPU its transform, features and band gains are used around this crate's networks |
 | `tract` 0.19 | [sonos/tract](https://github.com/sonos/tract) | MIT or Apache-2.0 | a dependency of `deep_filter`, compiled into the binaries; also runs the DTLN graphs as the reference of `tests/dtln.rs` |
 
 References:

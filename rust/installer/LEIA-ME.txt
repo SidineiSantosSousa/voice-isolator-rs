@@ -11,7 +11,8 @@ Como usar
     Voice Isolator   melhor qualidade; precisa de uma GPU AMD rapida.
     DTLN             leve, 16 kHz; roda em qualquer processador, inclusive
                      na GPU integrada.
-    DeepFilterNet3   leve, 48 kHz; roda so na CPU.
+    DeepFilterNet3   leve, 48 kHz; mais barato na CPU, e roda tambem
+                     em qualquer GPU AMD, inclusive na integrada.
 - Marque "Usar como microfone do Windows" e clique em Iniciar. Os aplicativos
   passam a gravar de "CABLE Output".
 - Na linha de comando: voice-isolate --help

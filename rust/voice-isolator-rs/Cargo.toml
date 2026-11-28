@@ -39,6 +39,9 @@ ctrlc = "3"
 # the light engines: DeepFilterNet3 through its own library (CPU), and ndarray for its interface
 deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet", tag = "v0.5.6", default-features = false, features = ["tract"] }
 ndarray = "0.15"
+# its model archive (a tar.gz of three ONNX files), for the GPU path of dfn_net.rs
+flate2 = "1"
+tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_Console", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Devices_FunctionDiscovery", "Win32_UI_Shell_PropertiesSystem"] }

@@ -434,27 +434,21 @@ impl Gui {
                             EngineKind::Dtln => {
                                 self.tr("leve, 16 kHz, GPU ou CPU", "light, 16 kHz, GPU or CPU")
                             }
-                            EngineKind::DeepFilterNet => {
-                                self.tr("leve, 48 kHz, só CPU", "light, 48 kHz, CPU only")
-                            }
+                            EngineKind::DeepFilterNet => self.tr(
+                                "leve, 48 kHz, ideal na CPU",
+                                "light, 48 kHz, best on the CPU",
+                            ),
                         });
                     });
                 });
                 ui.end_row();
 
                 ui.label(self.tr("Processador", "Processor"));
-                ui.add_enabled_ui(editable && self.engine.runs_on_gpu(), |ui| {
-                    let shown = if self.engine.runs_on_gpu() {
-                        self.processors
-                            .get(self.processor)
-                            .map_or(String::new(), |p| p.1.clone())
-                    } else {
-                        self.tr(
-                            "CPU (este modelo só usa a CPU)",
-                            "CPU (this model runs on the CPU only)",
-                        )
-                        .to_string()
-                    };
+                ui.add_enabled_ui(editable, |ui| {
+                    let shown = self
+                        .processors
+                        .get(self.processor)
+                        .map_or(String::new(), |p| p.1.clone());
                     egui::ComboBox::from_id_salt("processor")
                         .width(width)
                         .selected_text(shown)
@@ -484,7 +478,11 @@ impl Gui {
                 });
                 ui.end_row();
 
-                ui.label(if self.engine.runs_on_gpu() {
+                let on_gpu = self
+                    .processors
+                    .get(self.processor)
+                    .is_some_and(|p| p.0 != "cpu");
+                ui.label(if on_gpu {
                     self.tr("Uso da GPU", "GPU use")
                 } else {
                     self.tr("Uso da CPU", "CPU use")

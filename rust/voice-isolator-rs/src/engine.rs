@@ -3,8 +3,8 @@
 //! The Voice Isolator is the reason this crate exists; it needs a fast GPU
 //! in real time. The two light engines are other projects' noise suppressors,
 //! hundreds of times cheaper, for a machine or a moment where that GPU is
-//! not to be used: DTLN on any processor (an integrated GPU included) and
-//! DeepFilterNet3 on the CPU.
+//! not to be used: DTLN and DeepFilterNet3, on the CPU or on any GPU (an
+//! integrated one included).
 
 use std::sync::atomic::AtomicBool;
 
@@ -24,7 +24,7 @@ pub enum EngineKind {
     VoiceIsolator,
     /// DTLN: 16 kHz noise suppression, any processor.
     Dtln,
-    /// DeepFilterNet3: 48 kHz noise suppression, CPU only.
+    /// DeepFilterNet3: 48 kHz noise suppression, on the CPU or a GPU.
     DeepFilterNet,
 }
 
@@ -47,9 +47,11 @@ impl EngineKind {
         EngineKind::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// Whether the engine can run on a GPU (`--device rocm:N`).
-    pub fn runs_on_gpu(self) -> bool {
-        !matches!(self, EngineKind::DeepFilterNet)
+    /// Whether `auto` means the CPU for this engine: DeepFilterNet3 costs a
+    /// few percent of one core there, less than driving a GPU does, so a GPU
+    /// is used only when it is asked for by name.
+    pub fn prefers_cpu(self) -> bool {
+        matches!(self, EngineKind::DeepFilterNet)
     }
 }
 
@@ -57,7 +59,7 @@ impl EngineKind {
 #[derive(Clone, Debug)]
 pub struct EngineOptions {
     pub kind: EngineKind,
-    /// `cpu`, `rocm:N` or `auto`; DeepFilterNet runs on the CPU whatever it says.
+    /// `cpu`, `rocm:N` or `auto` (for DeepFilterNet, `auto` is the CPU).
     pub device: Option<String>,
     /// The Voice Isolator's own settings; the light engines have none.
     pub model: String,
@@ -111,7 +113,16 @@ impl Engine {
             EngineKind::Dtln => {
                 Engine::Dtln(Dtln::load(Device::parse(opts.device.as_deref())?, cancel)?)
             }
-            EngineKind::DeepFilterNet => Engine::DeepFilterNet(Box::new(DeepFilter::load(cancel)?)),
+            EngineKind::DeepFilterNet => {
+                let spec = opts.device.as_deref();
+                let auto = spec.is_none_or(|s| s.eq_ignore_ascii_case("auto"));
+                let device = if auto && opts.kind.prefers_cpu() {
+                    Device::Cpu
+                } else {
+                    Device::parse(spec)?
+                };
+                Engine::DeepFilterNet(Box::new(DeepFilter::load(&device, cancel)?))
+            }
         })
     }
 
@@ -159,7 +170,10 @@ impl Engine {
                 Device::Cpu => "cpu, one thread (DTLN)".to_string(),
                 gpu => format!("{}, DTLN", gpu.describe()),
             },
-            Engine::DeepFilterNet(_) => "cpu, one thread (DeepFilterNet3)".to_string(),
+            Engine::DeepFilterNet(d) => match d.device() {
+                Device::Cpu => "cpu, one thread (DeepFilterNet3)".to_string(),
+                gpu => format!("{}, DeepFilterNet3", gpu.describe()),
+            },
         }
     }
 
@@ -168,8 +182,14 @@ impl Engine {
         match self {
             Engine::VoiceIsolator(vi) => vi.warm_up(),
             Engine::Dtln(_) | Engine::DeepFilterNet(_) => {
+                // a quiet tone, not silence: DeepFilterNet skips silent frames
+                // and would leave its networks cold
+                let rate = self.sample_rate() as f32;
+                let tone: Vec<f32> = (0..4 * self.frame_samples())
+                    .map(|i| 0.05 * (std::f32::consts::TAU * 440.0 * i as f32 / rate).sin())
+                    .collect();
                 let mut s = self.stream()?;
-                s.push_mono(&vec![0.0; 4 * self.frame_samples()])?;
+                s.push_mono(&tone)?;
                 Ok(())
             }
         }
@@ -216,6 +236,6 @@ mod tests {
             assert_eq!(EngineKind::parse(kind.name()), Some(kind));
         }
         assert_eq!(EngineKind::parse("rnnoise"), None);
-        assert!(EngineKind::Dtln.runs_on_gpu() && !EngineKind::DeepFilterNet.runs_on_gpu());
+        assert!(EngineKind::DeepFilterNet.prefers_cpu() && !EngineKind::Dtln.prefers_cpu());
     }
 }

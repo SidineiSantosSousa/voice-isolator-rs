@@ -60,6 +60,12 @@ const KERNEL_NAMES: &[&str] = &[
     "dtln_norm",
     "selective_scan_states",
     "banded_linear",
+    "dfn_conv",
+    "dfn_convt",
+    "dfn_grouped",
+    "dfn_affine",
+    "dfn_gru_cell",
+    "dfn_swap",
 ];
 const BLOCK: u32 = 256;
 /// States the scan kernel keeps in registers; more go through the

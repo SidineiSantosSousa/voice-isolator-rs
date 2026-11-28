@@ -646,3 +646,107 @@ extern "C" __global__ void dtln_norm(const float* x, const float* gain, const fl
   var /= (float)n;
   y[i] = (x[i] - mean) / sqrtf(var + eps) * gain[i] + bias[i];
 }
+
+// ---------------------------------------------------------------------------
+// DeepFilterNet3 (`src/dfn_net.rs`): three small networks, one frame of 10 ms
+// at a time. Each kernel is a thread per output value.
+
+// 0 none, 1 relu, 2 sigmoid, 3 tanh
+__device__ float dfn_act(float v, int act) {
+  if (act == 1) return v > 0.0f ? v : 0.0f;
+  if (act == 2) return 1.0f / (1.0f + expf(-v));
+  if (act == 3) return tanhf(v);
+  return v;
+}
+
+// A convolution over frequency and over the last `kt` frames. `x` holds `kt`
+// frames of [groups * inp_g, fin], the oldest in slot `t0` (a ring); `w` is
+// [out, inp_g, kt, kf]; the frequency axis is padded by (kf - 1) / 2.
+extern "C" __global__ void dfn_conv(const float* x, i64 xoff, int t0, const float* w, const float* b, float* y,
+                                    i64 yoff, int out, int inp_g, int groups, int kt, int kf, int stride, int fin,
+                                    int fout, int act) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= out * fout) return;
+  int o = i / fout;
+  int f = i % fout;
+  int g = o / (out / groups);
+  int pad = (kf - 1) / 2;
+  i64 frame = (i64)inp_g * groups * fin;
+  float acc = b ? b[o] : 0.0f;
+  for (int t = 0; t < kt; ++t) {
+    const float* xs = x + xoff + ((t0 + t) % kt) * frame;
+    for (int ci = 0; ci < inp_g; ++ci) {
+      const float* xc = xs + (i64)(g * inp_g + ci) * fin;
+      const float* wr = w + (((i64)o * inp_g + ci) * kt + t) * kf;
+      for (int k = 0; k < kf; ++k) {
+        int p = f * stride + k - pad;
+        if (p >= 0 && p < fin) acc += wr[k] * xc[p];
+      }
+    }
+  }
+  y[yoff + i] = dfn_act(acc, act);
+}
+
+// A depthwise transposed convolution over frequency: kernel 3, stride 2,
+// padding 1, output padding 1, so [ch, fin] becomes [ch, 2 * fin].
+extern "C" __global__ void dfn_convt(const float* x, const float* w, float* y, int ch, int fin) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int fout = 2 * fin;
+  if (i >= ch * fout) return;
+  int c = i / fout;
+  int j = i % fout;
+  float acc = 0.0f;
+  for (int k = 0; k < 3; ++k) {
+    int n = j + 1 - k;
+    if (n >= 0 && (n & 1) == 0 && n / 2 < fin) acc += w[c * 3 + k] * x[(i64)c * fin + n / 2];
+  }
+  y[i] = acc;
+}
+
+// A linear layer in groups: y[g, h] = act(sum_i x[g, i] * w[g, i, h]).
+extern "C" __global__ void dfn_grouped(const float* x, i64 xoff, const float* w, float* y, i64 yoff, int groups,
+                                       int inp, int out, int act) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= groups * out) return;
+  int g = i / out;
+  int h = i % out;
+  const float* xg = x + xoff + (i64)g * inp;
+  const float* wg = w + (i64)g * inp * out;
+  float a0 = 0.0f, a1 = 0.0f;
+  int j = 0;
+  for (; j + 1 < inp; j += 2) {
+    a0 += xg[j] * wg[(i64)j * out + h];
+    a1 += xg[j + 1] * wg[(i64)(j + 1) * out + h];
+  }
+  for (; j < inp; ++j) a0 += xg[j] * wg[(i64)j * out + h];
+  y[yoff + i] = dfn_act(a0 + a1, act);
+}
+
+// y = w * x + b with w stored [inp, out] (see `dtln_column`).
+extern "C" __global__ void dfn_affine(const float* x, i64 xoff, const float* w, const float* b, float* y, i64 yoff,
+                                      int inp, int out) {
+  int o = blockIdx.x * blockDim.x + threadIdx.x;
+  if (o >= out) return;
+  y[yoff + o] = b[o] + dtln_column(w, out, o, x + xoff, inp);
+}
+
+// The GRU update from its two affine halves, gates in the order update,
+// reset, new (the reset applies to the hidden half of the new gate):
+// h = (1 - z) * n + z * h.
+extern "C" __global__ void dfn_gru_cell(const float* gx, const float* gh, float* h, int hidden) {
+  int u = blockIdx.x * blockDim.x + threadIdx.x;
+  if (u >= hidden) return;
+  float z = 1.0f / (1.0f + expf(-(gx[u] + gh[u])));
+  float r = 1.0f / (1.0f + expf(-(gx[hidden + u] + gh[hidden + u])));
+  float n = tanhf(gx[2 * hidden + u] + r * gh[2 * hidden + u]);
+  h[u] = (1.0f - z) * n + z * h[u];
+}
+
+// [a, b] to [b, a].
+extern "C" __global__ void dfn_swap(const float* x, float* y, int a, int b) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= a * b) return;
+  int p = i / b;
+  int q = i % b;
+  y[(i64)q * a + p] = x[i];
+}

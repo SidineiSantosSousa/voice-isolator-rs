@@ -121,9 +121,11 @@ struct Args {
     #[arg(long)]
     live_chunk_ms: Option<f64>,
     /// Live mode: the model. voice-isolator is this program's own (48 kHz,
-    /// the best isolation, needs a fast GPU); dtln (16 kHz, any processor,
-    /// an integrated GPU included) and deepfilternet (48 kHz, CPU only) are
-    /// light noise suppressors of other projects, downloaded on first use.
+    /// the best isolation, needs a fast GPU); dtln (16 kHz) and
+    /// deepfilternet (48 kHz) are light noise suppressors of other projects,
+    /// downloaded on first use, for any processor, an integrated GPU
+    /// included. deepfilternet uses a GPU only when --device names one:
+    /// it is cheaper on the CPU.
     #[arg(long, default_value = "voice-isolator", value_parser = ["voice-isolator", "dtln", "deepfilternet"])]
     live_engine: String,
     /// Live mode: how much the processor is used. The model runs once per
