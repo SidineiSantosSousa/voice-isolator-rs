@@ -276,7 +276,10 @@ with an empty cache nothing is downloaded; the loaded ROCm libraries come from t
 driver's from System32; the window runs a session and the cable carries the engine's render (1.00000).
 Consequences: the package is 588 MB (1.04 GB installed). It was tried on one machine, which has the HIP SDK
 installed as well: that the libraries in the package are enough on a machine without the SDK is shown by
-where they were loaded from, not by a clean machine. Removal was not exercised.
+where they were loaded from, not by a clean machine.
+Removal was exercised (`installer/test-uninstall.ps1`): the folder, the shortcut, the registry value, the
+product registration and the PATH entry go, the rest of the user's PATH and the settings and cache folder
+stay, and the package installs again afterwards.
 The upgrade was, and the first attempt lost six files: the package declared no file versions, so a versioned
 key file already on disk (`amd_comgr_3.dll`) made the installer leave its whole component out, and the removal
 of the old version then deleted those files. The package now declares the version of every file that has one

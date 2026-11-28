@@ -88,8 +88,8 @@ second pass have not been re-checked by a third.
   window was run in that setting: 18 % load, about 190 ms of delay).
 - The integrated GPU (`rocm:1`) runs the Voice Isolator correctly but 2 to 3.5 times slower than real time; no
   block size reaches real time there. The light engines do (`optimisation/PLAN.md`, ADR-017).
-- The installer was tried on the machine it was built on, which also has the HIP SDK; removal was not
-  exercised (an upgrade was: `installer/test-upgrade.ps1`).
+- The installer was tried only on the machine it was built on, which also has the HIP SDK (an upgrade and a
+  removal were exercised there: `installer/test-upgrade.ps1`, `installer/test-uninstall.ps1`).
 - The light engines were not compared by ear with the Voice Isolator or with AMD Noise Suppression, and not
   measured on music or overlapping voices, where they are expected to do worse.
 - Nobody has listened to the live output with a real voice in a call. With a file as input the cable carries
