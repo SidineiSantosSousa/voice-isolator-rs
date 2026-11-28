@@ -498,8 +498,24 @@ Consequences, and what was not checked:
 - Nothing with a person in it was checked: no menu of the icon was clicked, no hotkey was pressed, no
   session fell for real and came back, no sign-in, no sleep, no headset switched off and on, and nobody
   heard the listening device, the strength at 50 % or bypass. The checklist below is for that.
-- The 1.2.0 installer was built and its tables read back; it was **not installed**: that would replace the
-  program in use on this machine. The two new actions and the new steps of the scripts have not run.
+- The 1.2.0 installer was then installed, at the user's word, and its two tests run. `test-upgrade.ps1`:
+  1.2.0 over 1.1.0, then two upgrades with the program open in the tray; both times `CloseApp` ran, the
+  program left by itself, and all 1541 files were the new ones, without a reboot being asked for.
+  `test-uninstall.ps1`: with the program open in the tray and its value under `Run`, the removal ended
+  with exit code 0, the program had left, and the value was gone. 1.2.0 is what is installed now.
+- **A shell inside a packaged application has a registry and an AppData of its own.** The removal test
+  first reported the `Run` value as not removed. The value had never been where the installer looks: the
+  test was run from a shell inside an MSIX-packaged application, where a write to HKCU, or to a folder
+  under AppData, goes to a copy private to the package. The installer's copy of the program saw the real
+  registry, in which there was nothing to remove (a diagnostic build wrote out what it saw: the person's
+  own `Run` values, and not the test's). `test-uninstall.ps1` now writes and reads the value, and starts
+  the program, through batch files opened by the Windows shell, which run outside any package; it then
+  passes. A "fix" made on the first reading of the diagnostic (looking for the person's key by name under
+  `HKEY_USERS`) answered a problem that did not exist and was taken out again.
+- For the same reason, what the scripts of `tests/tray` did to the registry and to the settings folder
+  from that shell (the `Run` value corrected and removed, the notifications' name, the settings file)
+  was done in the package's private copy: the same code and the same calls, but not the person's own
+  hive. The removal test above is the one that ran against the real registry.
 - A plain `taskkill` does not end the program while its window is hidden: it reaches the main window
   only, which is not being drawn. `--quit` is the way; `taskkill /F` leaves the cable as the microphone
   until the program is next opened (the recovery of ADR-014).
@@ -538,8 +554,9 @@ Checklist for a person at a real Windows (each line: do, then expect):
 10. With a session on, tick "Ouvir a saída" on the headset. Expect: your own cleaned voice, a little late;
     the volume slider acts at once. Press "Desvio": the noise is back, the voice unchanged. Move
     "Intensidade" to 50 %: some of the noise is back.
-11. Install the 1.2.0 package over 1.1.0, then over itself, with the program in the tray and a session on
-    (`installer\test-upgrade.ps1`). Expect: the program leaves by itself, the Windows microphone is the
-    real one meanwhile, no reboot is asked for, every file is the new one.
-12. Remove it with the program in the tray and "Iniciar com o Windows" on (`installer\test-uninstall.ps1`).
-    Expect: the program leaves by itself; the value under `Run` is gone; the settings folder stays.
+11. Install a newer package with the program in the tray **and a session on** (the scripts did this with
+    no session). Expect: the program leaves by itself, the Windows microphone is the real one meanwhile,
+    no reboot is asked for, and the program opened again starts the session if it is set to.
+12. Remove the program with a session on and "Iniciar com o Windows" ticked from the window itself (the
+    script wrote the value as the program would). Expect: the program leaves by itself, the microphone is
+    the real one, the item is gone from Settings > Apps > Startup, the settings folder stays.

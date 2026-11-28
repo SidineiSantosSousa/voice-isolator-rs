@@ -21,4 +21,9 @@ powershell -ExecutionPolicy Bypass -File window.ps1   -Exe $exe -Cache "$env:TEM
 | `hotkeys.ps1` | a hotkey taken and released; one that another program holds |
 | `window.ps1` | the log; the window's place and size; a request to close, in the tray and shown |
 
+Run from a shell that is inside a packaged application (an MSIX package), these scripts see that
+package's private copy of the registry and of AppData: what `startup.ps1` writes and reads under `Run` is
+then not the person's own hive, though the program's code is the same. `installer/test-uninstall.ps1`
+goes through the Windows shell for that reason.
+
 What needs a person (a menu clicked, a headset switched off, a sign-in) is the checklist of ADR-023.
