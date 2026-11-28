@@ -12,6 +12,8 @@
 
 #[path = "gui/icon.rs"]
 mod icon;
+#[path = "gui/log.rs"]
+mod log;
 #[cfg(windows)]
 #[path = "gui/notify.rs"]
 mod notify;
@@ -172,6 +174,8 @@ struct Gui {
     bypass: bool,
     /// Why each hotkey that is asked for is not in force, if it is not.
     hotkey_errors: [Option<HotkeyError>; 3],
+    /// The state last written to the log: a line is written when it changes.
+    logged: String,
 }
 
 fn system_is_portuguese() -> bool {
@@ -262,6 +266,7 @@ impl Gui {
             overload_told: false,
             bypass: false,
             hotkey_errors: [None; 3],
+            logged: String::new(),
             portuguese: system_is_portuguese(),
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
@@ -1252,6 +1257,53 @@ impl Gui {
             .is_some_and(|s| overloaded(self.overloaded_since, now, s.verdict));
         self.watch(now, too_slow);
         self.apply_controls();
+        // the log has a line for each change of state
+        let state = self.state_for_the_log();
+        if state != self.logged {
+            log::write(&state);
+            self.logged = state;
+        }
+    }
+
+    /// The session's state in a line, for the log: no countdowns, so that
+    /// it changes only when something happened.
+    fn state_for_the_log(&self) -> String {
+        let processor = self
+            .processors
+            .get(self.processor)
+            .map_or("cpu", |p| p.0.as_str());
+        match &self.phase {
+            Phase::Idle => "stopped".to_string(),
+            Phase::Starting => format!("starting {} on {processor}", self.engine.name()),
+            Phase::Running(info) => format!(
+                "running {} on {}: {} -> {}",
+                self.engine.name(),
+                info.processor,
+                info.input,
+                info.output
+            ),
+            Phase::Failed(error) => format!("stopped by an error: {error}"),
+            Phase::Waiting(what) => format!("waiting for {what}"),
+            Phase::Retrying { error, .. } => {
+                format!("fell ({error}); trying again, failure {}", self.failures)
+            }
+        }
+    }
+
+    /// The options of this page go back to what they are on a first run.
+    /// The devices, the model and the processor are the main page's.
+    fn restore_defaults(&mut self) {
+        if self.starts_with_windows {
+            self.set_startup(false);
+        }
+        self.options = Options {
+            // said once is said
+            tray_notice_shown: self.options.tray_notice_shown,
+            ..Options::default()
+        };
+        self.hotkey_errors = [None; 3];
+        self.save_settings();
+        log::write("the options were restored to their defaults");
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
@@ -1288,6 +1340,30 @@ impl Gui {
         self.hotkey_options(ui);
         ui.add_space(8.0);
         self.audio_options(ui);
+        ui.add_space(10.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .button(self.tr("Abrir pasta de logs", "Open the log folder"))
+                .on_hover_text(self.tr(
+                    "O arquivo voice-isolate-gui.log registra cada mudança de estado, com data e hora.",
+                    "The file voice-isolate-gui.log has a line for each change of state, with its date and time.",
+                ))
+                .clicked()
+            {
+                open_folder(&log::folder());
+            }
+            if ui
+                .button(self.tr("Restaurar padrões", "Restore defaults"))
+                .on_hover_text(self.tr(
+                    "As opções desta página voltam ao padrão. Dispositivos, modelo e processador não mudam.",
+                    "The options of this page go back to their defaults. Devices, model and processor stay.",
+                ))
+                .clicked()
+            {
+                self.restore_defaults();
+            }
+        });
         if self.options != before {
             self.save_settings();
         }
@@ -1420,6 +1496,15 @@ impl Gui {
         ui.small(self.tr(
             "100%: só a voz, como sempre. Menos: parte do que foi removido volta, o que soa mais natural quando há pouco ruído. Vale na hora, com a sessão rodando.",
             "100%: the voice alone, as always. Less: part of what was removed comes back, which sounds more natural where there is little noise. It takes effect at once, with the session running.",
+        ));
+        let label = self.tr("Prioridade alta", "High priority");
+        ui.add_enabled(
+            cfg!(windows),
+            egui::Checkbox::new(&mut self.options.high_priority, label),
+        )
+        .on_hover_text(self.tr(
+            "O processo roda com prioridade alta no Windows: o trabalho de outros programas atrasa menos o áudio.",
+            "The process runs at a high priority in Windows: other programs' work delays the audio less.",
         ));
         ui.small(self.tr(
             "\"Ouvir a saída\", com o seu volume, fica na página principal.",
@@ -1625,6 +1710,31 @@ fn write_png(path: &str, width: usize, height: usize, rgba: &[u8]) -> std::io::R
     std::fs::write(path, out)
 }
 
+/// Opens a folder in the file manager.
+fn open_folder(folder: &std::path::Path) {
+    let _ = std::fs::create_dir_all(folder);
+    let program = if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    let _ = std::process::Command::new(program).arg(folder).spawn();
+}
+
+/// The options as the settings file has them, read before there is a
+/// window: its place and size are among them.
+fn saved_options() -> Options {
+    let mut options = Options::default();
+    if let Ok(text) = std::fs::read_to_string(settings_file()) {
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once('=') {
+                options.read(key, value);
+            }
+        }
+    }
+    options
+}
+
 fn lock(core: &Mutex<Gui>) -> MutexGuard<'_, Gui> {
     core.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1638,6 +1748,10 @@ struct App {
     /// Started for the tray (`--minimized`): hide once the window is out.
     start_hidden: bool,
     frames: u64,
+    /// Keep the window's place and size for the next time (not a self-check's).
+    remember_window: bool,
+    /// Since when the place or the size differs from what is saved.
+    moved: Option<Instant>,
 }
 
 impl eframe::App for App {
@@ -1645,6 +1759,34 @@ impl eframe::App for App {
         let mut gui = lock(&self.core);
         gui.draw(ctx);
         self.frames += 1;
+        // the window's place and size, saved a moment after they settle
+        if self.remember_window {
+            let (outer, inner, minimized) = ctx.input(|i| {
+                let v = i.viewport();
+                (v.outer_rect, v.inner_rect, v.minimized == Some(true))
+            });
+            if let (Some(outer), Some(inner), false) = (outer, inner, minimized) {
+                let now = [outer.min.x, outer.min.y, inner.width(), inner.height()];
+                let same = gui
+                    .options
+                    .window
+                    .is_some_and(|was| was.iter().zip(&now).all(|(a, b)| (a - b).abs() < 1.0));
+                // a hidden or minimized window reports a place far off screen
+                if !same && now[0] > -10_000.0 && now[1] > -10_000.0 && self.frames > 2 {
+                    gui.options.window = Some(now);
+                    self.moved = Some(Instant::now());
+                }
+            }
+            if self
+                .moved
+                .is_some_and(|at| at.elapsed() > Duration::from_secs(1))
+            {
+                self.moved = None;
+                gui.save_settings();
+            } else if self.moved.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        }
         #[cfg(windows)]
         if let Some(shell) = self.shell.as_ref().filter(|s| s.alive()) {
             let closing = ctx.input(|i| i.viewport().close_requested());
@@ -1670,6 +1812,10 @@ impl Drop for App {
     /// The window closed for good: the session ends, the default microphone
     /// is the real one again, and the icon leaves the tray.
     fn drop(&mut self) {
+        if self.moved.take().is_some() {
+            lock(&self.core).save_settings();
+        }
+        log::write("the window was closed: ending");
         lock(&self.core).end_session();
         #[cfg(windows)]
         if let Some(shell) = &mut self.shell {
@@ -1726,6 +1872,7 @@ fn main() -> eframe::Result {
         match win::claim_instance(&instance_name()) {
             win::Claim::First(first) => instance = Some(first),
             win::Claim::Second => {
+                log::write("another copy is running: this one leaves");
                 if !minimized {
                     win::signal_instance(&instance_name());
                 }
@@ -1733,19 +1880,35 @@ fn main() -> eframe::Result {
             }
         }
     }
+    log::write(&format!(
+        "voice-isolate-gui {} started{}",
+        env!("CARGO_PKG_VERSION"),
+        if minimized { " for the tray" } else { "" }
+    ));
     let picture = egui::IconData {
         rgba: icon::rgba(TrayState::Running, 64),
         width: 64,
         height: 64,
     };
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Voice Isolator")
+        .with_icon(Arc::new(picture))
+        .with_inner_size([540.0, 540.0])
+        .with_min_inner_size([460.0, 400.0])
+        // the self-check must not take the focus from whatever is in front
+        .with_active(!self_check);
+    // where it was and as large as it was, unless that screen is gone
+    if let Some([x, y, width, height]) = saved_options().window.filter(|_| !self_check) {
+        viewport = viewport.with_inner_size([width.max(460.0), height.max(400.0)]);
+        #[cfg(windows)]
+        if win::on_a_screen(x, y) {
+            viewport = viewport.with_position([x, y]);
+        }
+        #[cfg(not(windows))]
+        let _ = (x, y);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Voice Isolator")
-            .with_icon(Arc::new(picture))
-            .with_inner_size([540.0, 540.0])
-            .with_min_inner_size([460.0, 400.0])
-            // the self-check must not take the focus from whatever is in front
-            .with_active(!self_check),
+        viewport,
         ..Default::default()
     };
     // dropping the app at exit stops the session and waits for it
@@ -1768,6 +1931,13 @@ fn main() -> eframe::Result {
                     }
                 }));
             }
+            // told to close by an installer or a script, the program
+            // leaves as by "Sair"; told that Windows is shutting down, it
+            // restores the microphone, session or no session yet
+            #[cfg(windows)]
+            if !self_check {
+                voice_isolator::winmic::watch_session_end();
+            }
             #[cfg(windows)]
             let shell = match window_handle(cc) {
                 Some(window) if !self_check => Some(shell::Shell::start(
@@ -1785,6 +1955,8 @@ fn main() -> eframe::Result {
                 shell,
                 start_hidden,
                 frames: 0,
+                remember_window: !self_check,
+                moved: None,
             }))
         }),
     )
@@ -2093,6 +2265,51 @@ mod tests {
         let mut again = gui();
         again.read_settings(&g.settings_text());
         assert_eq!(again.options.intensity, 0.4);
+    }
+
+    #[test]
+    fn the_options_go_back_to_their_defaults_and_the_choices_stay() {
+        let mut g = gui();
+        g.engine = EngineKind::Dtln;
+        g.options.close_to_tray = false;
+        g.options.intensity = 0.3;
+        g.options.hotkeys[1] = "F9".into();
+        g.options.high_priority = true;
+        g.options.tray_notice_shown = true;
+        g.set_startup(true);
+        g.restore_defaults();
+        assert_eq!(
+            g.options,
+            Options {
+                tray_notice_shown: true,
+                ..Options::default()
+            }
+        );
+        assert!(!g.starts_with_windows);
+        assert_eq!(g.engine, EngineKind::Dtln);
+    }
+
+    #[test]
+    fn the_log_has_a_line_for_each_state() {
+        let mut g = gui();
+        assert_eq!(g.state_for_the_log(), "stopped");
+        g.phase = Phase::Waiting("Microfone (sem fio)".into());
+        assert_eq!(g.state_for_the_log(), "waiting for Microfone (sem fio)");
+        g.phase = Phase::Running(Box::new(info()));
+        assert_eq!(
+            g.state_for_the_log(),
+            "running voice-isolator on rocm:0 (Test): Microfone (USB) -> CABLE Input (VB-Audio Virtual Cable)"
+        );
+        g.failures = 3;
+        g.phase = Phase::Retrying {
+            error: "the input device stopped".into(),
+            at: Instant::now(),
+        };
+        // the same line until something happens: no countdown in it
+        assert_eq!(
+            g.state_for_the_log(),
+            "fell (the input device stopped); trying again, failure 3"
+        );
     }
 
     #[test]

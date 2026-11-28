@@ -12,12 +12,14 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, GetCurrentProcess, SetEvent, SetPriorityClass, WaitForSingleObject,
+    HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, DispatchMessageW, GetMessageW, IsIconic, KillTimer,
-    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, ASFW_ANY, MSG, SW_HIDE,
-    SW_RESTORE, SW_SHOW, WM_TIMER,
+    AllowSetForegroundWindow, DispatchMessageW, GetMessageW, GetSystemMetrics, IsIconic, KillTimer,
+    SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, ASFW_ANY, MSG, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+    WM_TIMER,
 };
 
 fn handle(window: isize) -> HWND {
@@ -176,4 +178,37 @@ impl Drop for Instance {
             }
         }
     }
+}
+
+/// Runs the process at a high priority, or at the normal one again. The
+/// audio threads already ask for the highest priority a process's class
+/// allows; this raises the class, and with it the thread the model runs on.
+pub fn set_high_priority(high: bool) {
+    let class = if high {
+        HIGH_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    // SAFETY: the handle is the pseudo-handle of this process, which needs
+    // no closing; the call takes it and a constant.
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), class);
+    }
+}
+
+/// Whether a point is on one of the screens: a window's saved place may be
+/// on a monitor that is no longer there.
+pub fn on_a_screen(x: f32, y: f32) -> bool {
+    // SAFETY: four reads of system metrics, which take a constant each.
+    let (left, top, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    // with room for the title bar to be caught by the mouse
+    let (x, y) = (x as i32, y as i32);
+    x >= left - 50 && y >= top - 10 && x <= left + width - 120 && y <= top + height - 60
 }

@@ -33,8 +33,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Console::SetConsoleCtrlHandler;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW, MSG,
-    WINDOW_EX_STYLE, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, RegisterClassW,
+    ENDSESSION_CLOSEAPP, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WNDCLASSW, WS_OVERLAPPED,
 };
 
 const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
@@ -443,11 +444,26 @@ const SESSION_END_CLASS: PCWSTR = windows::core::w!("VoiceIsolatorSessionEnd");
 /// window of the same class, and must not get this one's messages.
 static SESSION_END_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
+/// Whether this process was asked to close: see `close_asked`.
+static CLOSE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the process was asked to close since the last call: by a
+/// WM_CLOSE to its hidden window (`taskkill` without `/F`, a script), or by
+/// the end of the session with "close the application" in it, which is how
+/// the Restart Manager ends a program whose files an installer is about to
+/// replace. The microphone is already restored when this is true; a program
+/// that stays in the tray reads it and leaves.
+pub fn close_asked() -> bool {
+    CLOSE_ASKED.swap(false, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The window procedure of the hidden window below. Windows sends
 /// WM_ENDSESSION with a true wParam when the user signs out or shuts down:
 /// the process is ended right after, without unwinding, so the microphone
 /// is restored here. WM_QUERYENDSESSION is only agreed to: the shutdown can
-/// still be cancelled after it.
+/// still be cancelled after it. With ENDSESSION_CLOSEAPP it is not Windows
+/// that ends but an installer that wants the program gone, and waits for it
+/// to go: that, and a WM_CLOSE, are recorded for `close_asked`.
 unsafe extern "system" fn session_end_proc(
     window: HWND,
     message: u32,
@@ -460,7 +476,15 @@ unsafe extern "system" fn session_end_proc(
             if wparam.0 != 0 {
                 SESSION_ENDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 restore();
+                if lparam.0 as u32 & ENDSESSION_CLOSEAPP != 0 {
+                    CLOSE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
+            LRESULT(0)
+        }
+        // not destroyed: the window is there for as long as the process
+        WM_CLOSE => {
+            CLOSE_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
             LRESULT(0)
         }
         // SAFETY: forwards the arguments this procedure was called with.
@@ -472,8 +496,9 @@ unsafe extern "system" fn session_end_proc(
 /// hears the end of the Windows session. A window program gets no console
 /// events, and its own window does not turn a shutdown into a close, so
 /// this is what restores the microphone when the user signs out or shuts
-/// down with a session running.
-fn watch_session_end() {
+/// down with a session running. A program that stays running starts it as
+/// it opens, to be told to close as well (`close_asked`).
+pub fn watch_session_end() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
         std::thread::spawn(|| {
@@ -727,6 +752,36 @@ mod tests {
         assert_eq!(
             SESSION_ENDS.load(std::sync::atomic::Ordering::Relaxed),
             before + 1
+        );
+        // none of that was a request to close
+        assert!(!close_asked());
+        // SAFETY: as above, to our own window.
+        unsafe {
+            // a WM_CLOSE is one, and the window stays
+            SendMessageW(window, WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert!(close_asked() && !close_asked());
+            // so is the Restart Manager's end of session, after its query
+            assert_eq!(
+                SendMessageW(
+                    window,
+                    WM_QUERYENDSESSION,
+                    WPARAM(0),
+                    LPARAM(ENDSESSION_CLOSEAPP as isize)
+                )
+                .0,
+                1
+            );
+            SendMessageW(
+                window,
+                WM_ENDSESSION,
+                WPARAM(1),
+                LPARAM(ENDSESSION_CLOSEAPP as isize),
+            );
+        }
+        assert!(close_asked());
+        assert_eq!(
+            SESSION_ENDS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 2
         );
     }
 

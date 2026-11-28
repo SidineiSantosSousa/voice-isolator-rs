@@ -61,6 +61,11 @@ pub struct Options {
     /// How much of what the model removes stays removed, 0 to 1: at 1, the
     /// default, the output is the voice alone, as it always was.
     pub intensity: f32,
+    /// Run the process at a high priority, so that other programs' work
+    /// delays the audio less.
+    pub high_priority: bool,
+    /// Where the window was and how large, in points: x, y, width, height.
+    pub window: Option<[f32; 4]>,
 }
 
 impl Default for Options {
@@ -76,8 +81,22 @@ impl Default for Options {
             notify_errors: true,
             hotkeys: Default::default(),
             intensity: 1.0,
+            high_priority: false,
+            window: None,
         }
     }
+}
+
+/// "x,y,width,height" as four numbers, when it is that and a size a window
+/// can have.
+fn rectangle(text: &str) -> Option<[f32; 4]> {
+    let numbers: Vec<f32> = text
+        .split(',')
+        .map(|n| n.trim().parse())
+        .collect::<Result<_, _>>()
+        .ok()?;
+    let rect: [f32; 4] = numbers.try_into().ok()?;
+    (rect.iter().all(|v| v.is_finite()) && rect[2] >= 100.0 && rect[3] >= 100.0).then_some(rect)
 }
 
 /// The keys of the settings file for the hotkeys, in the same order.
@@ -101,6 +120,8 @@ impl Options {
             "auto_restart" => self.auto_restart = flag(value),
             "notify_errors" => self.notify_errors = flag(value),
             "intensity" => self.intensity = value.parse().map_or(1.0, |v: f32| v.clamp(0.0, 1.0)),
+            "high_priority" => self.high_priority = flag(value),
+            "window" => self.window = rectangle(value),
             other => match HOTKEY_KEYS.iter().position(|k| *k == other) {
                 Some(i) => self.hotkeys[i] = value.trim().to_string(),
                 None => return false,
@@ -116,10 +137,15 @@ impl Options {
             .zip(&self.hotkeys)
             .map(|(key, value)| format!("{key}={value}\n"))
             .collect();
+        let window = match self.window {
+            Some([x, y, w, h]) => format!("window={x:.0},{y:.0},{w:.0},{h:.0}\n"),
+            None => String::new(),
+        };
         format!(
             "close_to_tray={}\nminimize_to_tray={}\ntray_notice_shown={}\n\
              start_with_windows={}\nstart_minimized={}\nauto_start={}\n\
-             auto_restart={}\nnotify_errors={}\nintensity={:.2}\n{hotkeys}",
+             auto_restart={}\nnotify_errors={}\nintensity={:.2}\nhigh_priority={}\n\
+             {hotkeys}{window}",
             u8::from(self.close_to_tray),
             u8::from(self.minimize_to_tray),
             u8::from(self.tray_notice_shown),
@@ -129,6 +155,7 @@ impl Options {
             u8::from(self.auto_restart),
             u8::from(self.notify_errors),
             self.intensity,
+            u8::from(self.high_priority),
         )
     }
 }
@@ -160,6 +187,8 @@ mod tests {
             notify_errors: false,
             hotkeys: ["Ctrl+Alt+L".into(), String::new(), "F9".into()],
             intensity: 0.65,
+            high_priority: true,
+            window: Some([120.0, -40.0, 700.0, 520.0]),
         };
         assert_eq!(read_all(&changed.lines()), changed);
         assert_eq!(read_all(&Options::default().lines()), Options::default());
@@ -181,5 +210,14 @@ mod tests {
         assert_eq!(read_all("intensity=abc\n").intensity, 1.0);
         assert_eq!(read_all("intensity=7\n").intensity, 1.0);
         assert_eq!(read_all("intensity=-1\n").intensity, 0.0);
+        assert!(!o.high_priority && o.window.is_none());
+        // a place that is not four numbers, or not a window's size, is none
+        assert_eq!(
+            read_all("window=10,20,640,480\n").window,
+            Some([10.0, 20.0, 640.0, 480.0])
+        );
+        assert_eq!(read_all("window=10,20,640\n").window, None);
+        assert_eq!(read_all("window=a,b,c,d\n").window, None);
+        assert_eq!(read_all("window=0,0,5,5\n").window, None);
     }
 }

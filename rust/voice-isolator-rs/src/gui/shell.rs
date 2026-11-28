@@ -21,7 +21,7 @@ use voice_isolator::engine::EngineKind;
 
 use super::icon::{self, TrayState};
 use super::options::{HotkeyAction, HotkeyError};
-use super::{lock, model_name, notify, win, Gui, TrayView};
+use super::{lock, log, model_name, notify, win, Gui, TrayView};
 
 /// How often the state is looked at while nothing else happens.
 const TICK: Duration = Duration::from_millis(250);
@@ -232,10 +232,15 @@ fn run(
     if let Some(icon) = picture(shown.state) {
         builder = builder.with_icon(icon);
     }
-    let Ok(tray) = builder.build() else {
-        return;
+    let tray = match builder.build() {
+        Ok(tray) => tray,
+        Err(e) => {
+            log::write(&format!("the tray icon could not be created: {e}"));
+            return;
+        }
     };
     alive.store(true, Ordering::Relaxed);
+    let mut high_priority = false;
 
     // "Sair" was chosen: the session ends and the process with it, from the
     // loop below, once the menu has closed
@@ -305,10 +310,33 @@ fn run(
         }
         // the hotkeys follow the options, and the window is told which of
         // them Windows would not take
-        let wanted = lock(&core).options.hotkeys.clone();
+        let (wanted, high) = {
+            let gui = lock(&core);
+            (gui.options.hotkeys.clone(), gui.options.high_priority)
+        };
         if let Some(errors) = hotkeys.follow(&wanted) {
+            for (text, error) in wanted.iter().zip(&errors) {
+                if let Some(error) = error {
+                    log::write(&format!("hotkey {text:?} is not in force: {error:?}"));
+                }
+            }
             lock(&core).hotkey_errors = errors;
             ctx.request_repaint();
+        }
+        if high != high_priority {
+            high_priority = high;
+            win::set_high_priority(high);
+            log::write(if high {
+                "process priority: high"
+            } else {
+                "process priority: normal"
+            });
+        }
+        // an installer about to replace the program, or a script, asked it
+        // to close: the same way out as "Sair"
+        if voice_isolator::winmic::close_asked() {
+            log::write("asked to close by Windows, an installer or a script");
+            quit.store(true, Ordering::Relaxed);
         }
         // another copy of the program was started: it asked for the window
         if instance.as_ref().is_some_and(|i| i.signalled()) {
@@ -336,7 +364,10 @@ fn run(
             (gui.tray_view(), std::mem::take(&mut gui.notices))
         };
         for (title, text) in notices {
-            let _ = notify::show(&title, &text);
+            match notify::show(&title, &text) {
+                Ok(()) => log::write(&format!("notification: {text}")),
+                Err(e) => log::write(&format!("notification not shown ({e}): {text}")),
+            }
         }
         if view != shown || stale.swap(false, Ordering::Relaxed) {
             if view.state != shown.state {
