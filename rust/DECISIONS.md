@@ -402,3 +402,6 @@ voice's own level is no longer shown; `LiveStatus::output_peak` still carries it
 A self-check of the window fed from a file used to become the Windows microphone for its nine seconds, and
 applications listening to the microphone got the test recording. It now plays into the cable and leaves
 the default microphone alone (`gui.rs::session_output`).
+The 1.1.0 installer was built and installed over 1.0.1 without switches (16 s): 1541 files, one product
+registered at 1.1.0, the two programs identical to the build, and the installed `voice-isolate` rendered a
+file on the GPU with the libraries it carries. No live session was run from the installed copy.
