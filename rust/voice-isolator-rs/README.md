@@ -48,7 +48,8 @@ time there. On the GPU the port runs both faster than real time. The original wa
 models, the ROCm libraries the GPU backend loads and the licences, with nothing to download afterwards. It installs
 for the current user (`%LOCALAPPDATA%\Programs\Voice Isolator`, a Start menu shortcut, the folder on PATH). The AMD
 graphics driver and VB-CABLE are not in it. A built package is attached to the repository's
-[releases](https://github.com/SidineiSantosSousa/voice-isolator-rs/releases). See ADR-018 in [`../DECISIONS.md`](../DECISIONS.md).
+[releases](https://github.com/SidineiSantosSousa/voice-isolator-rs/releases), with the steps to install it: download the
+`.msi`, double-click it, open Voice Isolator from the Start menu. See ADR-018 in [`../DECISIONS.md`](../DECISIONS.md).
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File ..\installer\build-msi.ps1

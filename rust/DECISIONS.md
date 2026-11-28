@@ -309,4 +309,5 @@ original's to 2.1e-7. The CPU is still not a realtime route: 2.6 times real time
 exponential agrees with the library's to a couple of units in the last place, so a render on a processor
 without AVX2 may differ from one with it in the last bits; both are inside the goldens' tolerance. The
 installer published as v1.0.0 was built before these changes: its GPU path is the same, its CPU path the
-slower one.
+slower one. v1.0.1 carries them; it was installed over 1.0.0 the way a double-click does (no switches: six
+seconds, nothing asked) and through `installer/test-upgrade.ps1`.
