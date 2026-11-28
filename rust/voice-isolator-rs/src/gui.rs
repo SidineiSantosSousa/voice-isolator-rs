@@ -10,13 +10,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use voice_isolator::backend::hip;
 use voice_isolator::engine::EngineKind;
 use voice_isolator::live::{
-    self, AudioDevices, GpuUse, LiveEvent, LiveInfo, LiveOptions, LiveStatus, Verdict,
+    self, AudioDevices, GpuUse, LiveControls, LiveEvent, LiveInfo, LiveOptions, LiveStatus, Verdict,
 };
 use voice_isolator::registry;
 use voice_isolator::session::{LiveSession, SessionMessage, SessionSettings};
@@ -48,6 +49,13 @@ struct Gui {
     lookahead: usize,
     gpu_use: GpuUse,
     engine: EngineKind,
+    /// Also play the output on `listen_device` (empty: the default playback
+    /// device) at `listen_volume`, to hear what applications get.
+    listen: bool,
+    listen_device: String,
+    listen_volume: f32,
+    /// What a running session reads as it goes: the listening device.
+    controls: Arc<LiveControls>,
     session: Option<LiveSession>,
     phase: Phase,
     status: Option<LiveStatus>,
@@ -149,6 +157,10 @@ impl Gui {
             lookahead: 0,
             gpu_use: GpuUse::default(),
             engine: EngineKind::default(),
+            listen: false,
+            listen_device: String::new(),
+            listen_volume: 1.0,
+            controls: Arc::default(),
             session: None,
             phase: Phase::Idle,
             status: None,
@@ -217,6 +229,12 @@ impl Gui {
                 }
                 "gpu_use" => self.gpu_use = GpuUse::parse(value).unwrap_or_default(),
                 "engine" => self.engine = EngineKind::parse(value).unwrap_or_default(),
+                "listen" => self.listen = value == "1",
+                // kept even while the device is away: a headset comes back
+                "listen_device" => self.listen_device = value.to_string(),
+                "listen_volume" => {
+                    self.listen_volume = value.parse().map_or(1.0, |v: f32| v.clamp(0.0, 1.0))
+                }
                 "language" => self.portuguese = value == "pt",
                 _ => {}
             }
@@ -225,7 +243,7 @@ impl Gui {
 
     fn save_settings(&self) {
         let text = format!(
-            "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\n",
+            "input={}\noutput={}\nprocessor={}\nas_microphone={}\nlookahead={}\ngpu_use={}\nengine={}\nlanguage={}\nlisten={}\nlisten_device={}\nlisten_volume={:.2}\n",
             self.input,
             self.output,
             self.processors
@@ -235,7 +253,10 @@ impl Gui {
             self.lookahead,
             self.gpu_use.name(),
             self.engine.name(),
-            if self.portuguese { "pt" } else { "en" }
+            if self.portuguese { "pt" } else { "en" },
+            u8::from(self.listen),
+            self.listen_device,
+            self.listen_volume
         );
         let path = settings_file();
         if let Some(dir) = path.parent() {
@@ -313,6 +334,7 @@ impl Gui {
                 gpu_use: self.gpu_use,
                 input_file: self.self_check.as_ref().and_then(|c| c.input_file.clone()),
                 status_every: Duration::from_millis(200),
+                controls: self.controls.clone(),
                 ..LiveOptions::default()
             },
         };
@@ -368,6 +390,75 @@ impl Gui {
                 }
             }
         }
+    }
+
+    /// Tells the session, running or to come, where to play the output for
+    /// listening. A self-check fed from a file never does: its audio is a
+    /// test recording, and must not come out of the headset.
+    fn apply_listening(&self) {
+        let rehearsal = self
+            .self_check
+            .as_ref()
+            .is_some_and(|c| c.input_file.is_some());
+        self.controls
+            .set_monitor((self.listen && !rehearsal).then(|| self.listen_device.clone()));
+        self.controls.set_monitor_volume(self.listen_volume);
+    }
+
+    /// The row that turns listening on: it works while a session runs.
+    fn listening_ui(&mut self, ui: &mut egui::Ui, width: f32) {
+        let default_text = self.tr("Usar padrão", "Use default");
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let on = self.tr("em", "on");
+                ui.checkbox(&mut self.listen, on).on_hover_text(self.tr(
+                    "Toca também a saída neste dispositivo, para você ouvir o que os aplicativos recebem. Use fones: em caixas de som o microfone capta o próprio som.",
+                    "Also plays the output on this device, so that you hear what applications get. Use headphones: with speakers the microphone picks its own sound up.",
+                ));
+                let shown = if self.listen_device.is_empty() {
+                    match &self.devices.default_output {
+                        Some(n) => format!("{default_text} ({n})"),
+                        None => default_text.to_string(),
+                    }
+                } else {
+                    self.listen_device.clone()
+                };
+                egui::ComboBox::from_id_salt("listen")
+                    .width((width - 60.0).max(120.0))
+                    .truncate()
+                    .selected_text(shown)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.listen_device, String::new(), default_text);
+                        for name in self.devices.outputs.clone() {
+                            ui.selectable_value(&mut self.listen_device, name.clone(), name);
+                        }
+                    });
+            });
+            if self.listen {
+                ui.horizontal(|ui| {
+                    ui.small(self.tr("Volume", "Volume"));
+                    ui.add(
+                        egui::Slider::new(&mut self.listen_volume, 0.0..=1.0)
+                            .custom_formatter(|v, _| format!("{:.0}%", 100.0 * v))
+                            .custom_parser(|text| {
+                                text.trim().trim_end_matches('%').parse::<f64>().ok().map(|v| v / 100.0)
+                            }),
+                    );
+                    // what the session says of it, while one runs
+                    match self.status.and_then(|s| s.listening) {
+                        Some(true) => ui.small(self.tr("tocando", "playing")),
+                        Some(false) => ui.small(
+                            RichText::new(self.tr(
+                                "dispositivo indisponível",
+                                "device unavailable",
+                            ))
+                            .color(YELLOW),
+                        ),
+                        None => ui.small(""),
+                    };
+                });
+            }
+        });
     }
 
     /// Stops the running session and starts it again with another model:
@@ -448,6 +539,10 @@ impl Gui {
                         };
                     });
                 });
+                ui.end_row();
+
+                ui.label(self.tr("Ouvir a saída", "Listen to the output"));
+                self.listening_ui(ui, width);
                 ui.end_row();
 
                 ui.label(self.tr("Modelo", "Model"));
@@ -786,7 +881,22 @@ impl Gui {
         // the meters fall back between reports
         self.input_level *= 0.92;
         self.removed_level *= 0.92;
+        self.apply_listening();
         egui::CentralPanel::default().show(ctx, |ui| {
+            // a window made small scrolls instead of cutting its last rows
+            egui::ScrollArea::vertical()
+                .auto_shrink(false)
+                .show(ui, |ui| self.panel(ctx, ui));
+        });
+        if self.busy() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        self.run_self_check(ctx);
+    }
+
+    /// Everything the window shows, top to bottom.
+    fn panel(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        {
             ui.horizontal(|ui| {
                 ui.heading("Voice Isolator");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -840,11 +950,7 @@ impl Gui {
             ui.add_space(12.0);
             ui.separator();
             self.status_ui(ui);
-        });
-        if self.busy() {
-            ctx.request_repaint_after(Duration::from_millis(50));
         }
-        self.run_self_check(ctx);
     }
 }
 
@@ -972,7 +1078,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Voice Isolator")
-            .with_inner_size([540.0, 470.0])
+            .with_inner_size([540.0, 540.0])
             .with_min_inner_size([460.0, 400.0])
             // the self-check must not take the focus from whatever is in front
             .with_active(std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_none()),
@@ -1101,6 +1207,7 @@ mod tests {
                     input_peak: 0.3,
                     output_peak: 0.2,
                     removed_rms: 0.05,
+                    listening: None,
                     verdict,
                 });
                 assert!(frame(&mut g) > 0);
@@ -1161,6 +1268,7 @@ mod tests {
             input_peak: 0.3,
             output_peak: 0.2,
             removed_rms: 0.05,
+            listening: None,
             verdict: Verdict::TooSlow,
         });
         for engine in [EngineKind::VoiceIsolator, EngineKind::Dtln] {

@@ -438,6 +438,10 @@ unsafe extern "system" fn on_console_event(kind: u32) -> BOOL {
 /// How many times Windows announced the end of the session to this process.
 static SESSION_ENDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const SESSION_END_CLASS: PCWSTR = windows::core::w!("VoiceIsolatorSessionEnd");
+/// The hidden window of this process, once created (0 before). It is kept
+/// here and never looked up by its class: another copy of the program has a
+/// window of the same class, and must not get this one's messages.
+static SESSION_END_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 /// The window procedure of the hidden window below. Windows sends
 /// WM_ENDSESSION with a true wParam when the user signs out or shuts down:
@@ -502,9 +506,10 @@ fn watch_session_end() {
                     instance,
                     None,
                 );
-                if created.is_err() {
+                let Ok(window) = created else {
                     return;
-                }
+                };
+                SESSION_END_WINDOW.store(window.0 as isize, std::sync::atomic::Ordering::Relaxed);
                 let mut message = MSG::default();
                 while GetMessageW(&mut message, None, 0, 0).as_bool() {
                     DispatchMessageW(&message);
@@ -687,21 +692,21 @@ mod tests {
 
     #[test]
     fn the_end_of_the_windows_session_is_heard() {
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
         watch_session_end();
-        // the window is created on its own thread: wait for it
-        let mut window = None;
+        // the window is created on its own thread: wait for it. It is this
+        // process's own, by its handle: a search by class finds the window of
+        // a copy of the program that is running, and would end its session
+        let mut window = 0;
         for _ in 0..200 {
-            // SAFETY: looks a window up by the class registered above.
-            if let Ok(w) = unsafe { FindWindowW(SESSION_END_CLASS, None) } {
-                if !w.is_invalid() {
-                    window = Some(w);
-                    break;
-                }
+            window = SESSION_END_WINDOW.load(std::sync::atomic::Ordering::Relaxed);
+            if window != 0 {
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let window = window.expect("the session-end window was not created");
+        assert_ne!(window, 0, "the session-end window was not created");
+        let window = HWND(window as *mut std::ffi::c_void);
         let before = SESSION_ENDS.load(std::sync::atomic::Ordering::Relaxed);
         // SAFETY: sends the messages Windows sends at sign-out to our own window.
         unsafe {

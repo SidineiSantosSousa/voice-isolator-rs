@@ -27,7 +27,7 @@
 //! and the window (`gui.rs`) shows them.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -142,6 +142,50 @@ impl GpuUse {
     }
 }
 
+/// What a running session can be told. The loop reads it as it goes, so
+/// nothing here stops or restarts the session.
+#[derive(Debug)]
+pub struct LiveControls {
+    /// The device the output is also played on, to listen to it: `None` for
+    /// none, an empty name for the default playback device.
+    monitor: Mutex<Option<String>>,
+    /// The listening volume, 0 to 1, as the bits of an `f32`.
+    monitor_volume: AtomicU32,
+}
+
+impl Default for LiveControls {
+    fn default() -> Self {
+        LiveControls {
+            monitor: Mutex::new(None),
+            monitor_volume: AtomicU32::new(1f32.to_bits()),
+        }
+    }
+}
+
+impl LiveControls {
+    /// Listen on `device` (a name, or empty for the default playback
+    /// device), or stop listening with `None`.
+    pub fn set_monitor(&self, device: Option<String>) {
+        *self.monitor.lock().unwrap_or_else(|e| e.into_inner()) = device;
+    }
+
+    pub fn monitor(&self) -> Option<String> {
+        self.monitor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_monitor_volume(&self, volume: f32) {
+        self.monitor_volume
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn monitor_volume(&self) -> f32 {
+        f32::from_bits(self.monitor_volume.load(Ordering::Relaxed))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveOptions {
     /// Input device: None or "default", an index of the listing, or part of a name.
@@ -161,6 +205,8 @@ pub struct LiveOptions {
     /// Feed this audio file, looped and at the pace of real time, instead of
     /// a microphone: a way to try a set-up without speaking.
     pub input_file: Option<String>,
+    /// What can be changed while the session runs.
+    pub controls: Arc<LiveControls>,
 }
 
 impl Default for LiveOptions {
@@ -174,6 +220,7 @@ impl Default for LiveOptions {
             gpu_use: GpuUse::default(),
             status_every: Duration::from_secs(5),
             input_file: None,
+            controls: Arc::default(),
         }
     }
 }
@@ -218,6 +265,9 @@ pub struct LiveStatus {
     /// The level (root mean square) of what the engine took out of the
     /// input since the last status: the input minus the voice.
     pub removed_rms: f32,
+    /// Listening to the output on a second device: `None` when it was not
+    /// asked for, else whether it is playing (the device may be away).
+    pub listening: Option<bool>,
     pub verdict: Verdict,
 }
 
@@ -501,6 +551,139 @@ fn fill<T: Copy>(
     }
 }
 
+/// A playback stream of `device` in its default format, fed from `shared`.
+#[allow(clippy::too_many_arguments)]
+fn playback_stream(
+    device: &cpal::Device,
+    config: &cpal::SupportedStreamConfig,
+    shared: Arc<Mutex<Playback>>,
+    prebuffer: Arc<AtomicUsize>,
+    underruns: Arc<AtomicUsize>,
+    callbacks: Arc<AtomicUsize>,
+    on_error: impl FnMut(cpal::StreamError) + Send + 'static,
+) -> Result<cpal::Stream> {
+    let channels = config.channels() as usize;
+    let (s, u, c, p) = (shared, underruns, callbacks, prebuffer);
+    let stream = match config.sample_format() {
+        cpal::SampleFormat::F32 => device.build_output_stream(
+            &config.config(),
+            move |d: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                fill(d, channels, &s, &p, &u, &c, |v| v)
+            },
+            on_error,
+            None,
+        ),
+        cpal::SampleFormat::I16 => device.build_output_stream(
+            &config.config(),
+            move |d: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                fill(d, channels, &s, &p, &u, &c, |v| {
+                    (v.clamp(-1.0, 1.0) * 32767.0) as i16
+                })
+            },
+            on_error,
+            None,
+        ),
+        cpal::SampleFormat::U16 => device.build_output_stream(
+            &config.config(),
+            move |d: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                fill(d, channels, &s, &p, &u, &c, |v| {
+                    ((v.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
+                })
+            },
+            on_error,
+            None,
+        ),
+        other => bail!("the device's sample format {other:?} is not supported"),
+    }?;
+    Ok(stream)
+}
+
+/// How often a listening device that is away is looked for again. Looking
+/// lists the playback devices, which takes the loop a few milliseconds.
+const MONITOR_RETRY: Duration = Duration::from_secs(5);
+
+/// A second playback of the session's output, on a device to listen on. It
+/// is a convenience: when its device is away or fails, the session goes on
+/// without it and looks for it again every `MONITOR_RETRY`.
+struct Monitor {
+    /// What was asked for, to notice when another device is.
+    spec: String,
+    _stream: cpal::Stream,
+    shared: Arc<Mutex<Playback>>,
+    prebuffer: Arc<AtomicUsize>,
+    to_device: StreamResampler,
+    rate: usize,
+    failed: Arc<AtomicBool>,
+}
+
+impl Monitor {
+    /// Opens the device `spec` names (empty: the default playback device).
+    /// `taken` is the session's own output, which is not listened on twice.
+    fn open(spec: &str, taken: &str, model_rate: usize) -> Result<Monitor> {
+        let host = cpal::default_host();
+        let device = pick(
+            host.output_devices()?.collect(),
+            host.default_output_device(),
+            Some(spec),
+            "listening",
+        )?;
+        let name = device.name().unwrap_or_default();
+        if name == taken {
+            bail!("the listening device is the session's own output ({name})");
+        }
+        let config = device
+            .default_output_config()
+            .context("the listening device offers no playback format")?;
+        let rate = config.sample_rate().0 as usize;
+        let shared = Arc::new(Mutex::new(Playback {
+            queue: VecDeque::new(),
+            primed: false,
+            played: false,
+        }));
+        let prebuffer = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicBool::new(false));
+        let flag = failed.clone();
+        let stream = playback_stream(
+            &device,
+            &config,
+            shared.clone(),
+            prebuffer.clone(),
+            Arc::default(),
+            Arc::default(),
+            move |_| flag.store(true, Ordering::Relaxed),
+        )
+        .with_context(|| format!("opening the listening device {name}"))?;
+        stream.play()?;
+        Ok(Monitor {
+            spec: spec.to_string(),
+            _stream: stream,
+            shared,
+            prebuffer,
+            to_device: StreamResampler::new(model_rate, rate),
+            rate,
+            failed,
+        })
+    }
+
+    /// Queues `voice` (at the model's rate) at `volume`, behind a cushion of
+    /// `cushion_seconds`.
+    fn play(&mut self, voice: &[f32], volume: f32, cushion_seconds: f64) {
+        let prebuffer = (cushion_seconds * self.rate as f64) as usize;
+        self.prebuffer.store(prebuffer, Ordering::Relaxed);
+        let mut samples = self.to_device.push(voice);
+        samples.iter_mut().for_each(|v| *v *= volume);
+        let slack = (QUEUE_SLACK_SECONDS * self.rate as f64) as usize;
+        let mut p = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        enqueue(&mut p, samples, prebuffer, slack);
+    }
+}
+
+/// Whether to open the listening device now: it is asked for, it is not
+/// open, and either it was never tried or the last try is old enough.
+fn monitor_due(wanted: bool, open: bool, last_try: Option<Duration>) -> bool {
+    wanted && !open && last_try.is_none_or(|t| t >= MONITOR_RETRY)
+}
+
 /// Queues new output, keeping the queue near its target depth. Returns the
 /// samples dropped to do so.
 fn enqueue(p: &mut Playback, samples: Vec<f32>, prebuffer: usize, slack: usize) -> usize {
@@ -749,47 +932,20 @@ pub fn run(
     let callbacks = Arc::new(AtomicUsize::new(0));
     let prebuffer = Arc::new(AtomicUsize::new(cushion(chunk_frames)));
     let slack = (QUEUE_SLACK_SECONDS * out_rate as f64) as usize;
-    let playback = {
-        let config = out_config.config();
-        let (s, u, c, p) = (
-            shared.clone(),
-            underruns.clone(),
-            callbacks.clone(),
-            prebuffer.clone(),
-        );
-        match out_config.sample_format() {
-            cpal::SampleFormat::F32 => output.build_output_stream(
-                &config,
-                move |d: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    fill(d, out_channels, &s, &p, &u, &c, |v| v)
-                },
-                on_error("output"),
-                None,
-            ),
-            cpal::SampleFormat::I16 => output.build_output_stream(
-                &config,
-                move |d: &mut [i16], _: &cpal::OutputCallbackInfo| {
-                    fill(d, out_channels, &s, &p, &u, &c, |v| {
-                        (v.clamp(-1.0, 1.0) * 32767.0) as i16
-                    })
-                },
-                on_error("output"),
-                None,
-            ),
-            cpal::SampleFormat::U16 => output.build_output_stream(
-                &config,
-                move |d: &mut [u16], _: &cpal::OutputCallbackInfo| {
-                    fill(d, out_channels, &s, &p, &u, &c, |v| {
-                        ((v.clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
-                    })
-                },
-                on_error("output"),
-                None,
-            ),
-            other => bail!("the output device's sample format {other:?} is not supported"),
-        }
-        .with_context(|| format!("opening the output device {output_name}"))?
-    };
+    let playback = playback_stream(
+        &output,
+        &out_config,
+        shared.clone(),
+        prebuffer.clone(),
+        underruns.clone(),
+        callbacks.clone(),
+        on_error("output"),
+    )
+    .with_context(|| format!("opening the output device {output_name}"))?;
+    // listening to the output on a second device, when the controls ask
+    let mut monitor: Option<Monitor> = None;
+    let mut monitor_tried: Option<(String, Instant)> = None;
+    let output_device_name = output_name.clone();
 
     // the first blocks of a session pay for allocations and kernel start-up:
     // spend that before any audio is waiting
@@ -867,6 +1023,7 @@ pub fn run(
     let (mut busy, mut heard, mut dropped_in, mut dropped_out, mut gaps) =
         (Duration::ZERO, 0usize, 0usize, 0usize, 0usize);
     let (mut in_peak, mut out_peak) = (0f32, 0f32);
+    let mut listening: Option<bool> = None;
     let (mut busy_a, mut heard_a, mut dropped_a) = (Duration::ZERO, 0usize, false);
     let mut last_report = Instant::now();
     let mut last_adapt = Instant::now();
@@ -928,6 +1085,30 @@ pub fn run(
             let at_device = to_device.push(&voice);
             let spent = t.elapsed();
             removed.feed(&at_model, &voice);
+            // the listening device follows the controls: opened when asked
+            // for, dropped when not, when another is asked for or when it
+            // failed, and looked for again from time to time while away
+            let wanted = opts.controls.monitor();
+            if monitor.as_ref().is_some_and(|m| {
+                wanted.as_deref() != Some(m.spec.as_str()) || m.failed.load(Ordering::Relaxed)
+            }) {
+                monitor = None;
+            }
+            if let Some(spec) = &wanted {
+                let last_try = monitor_tried
+                    .as_ref()
+                    .filter(|(tried, _)| tried == spec)
+                    .map(|(_, at)| at.elapsed());
+                if monitor_due(true, monitor.is_some(), last_try) {
+                    monitor_tried = Some((spec.clone(), Instant::now()));
+                    monitor = Monitor::open(spec, &output_device_name, model_rate).ok();
+                }
+            }
+            if let Some(m) = &mut monitor {
+                let cushion = chunk_frames as f64 * frame_ms / 1000.0 + CUSHION_SECONDS;
+                m.play(&voice, opts.controls.monitor_volume(), cushion);
+            }
+            listening = wanted.map(|_| monitor.is_some());
             busy += spent;
             busy_a += spent;
             heard += chunk.len();
@@ -973,6 +1154,7 @@ pub fn run(
                 input_peak: in_peak,
                 output_peak: out_peak,
                 removed_rms: removed.take_rms(),
+                listening,
                 verdict: verdict(load, dropped_in > 0, gaps > 0 || dropped_out > 0),
             }));
             (busy, heard, dropped_in, dropped_out, gaps) = (Duration::ZERO, 0, 0, 0, 0);
@@ -983,6 +1165,7 @@ pub fn run(
     feeding.store(false, Ordering::Relaxed);
     drop(capture);
     drop(playback);
+    drop(monitor);
     Ok(())
 }
 
@@ -1018,6 +1201,33 @@ mod tests {
         let mut untouched = Removed::new(0);
         untouched.feed(&x, &x);
         assert_eq!(untouched.take_rms(), 0.0);
+    }
+
+    #[test]
+    fn a_listening_device_is_opened_when_asked_and_retried_while_away() {
+        let (never, recent, old) = (None, Some(Duration::from_secs(1)), Some(MONITOR_RETRY));
+        // asked for and never tried, or tried long enough ago
+        assert!(monitor_due(true, false, never));
+        assert!(monitor_due(true, false, old));
+        // not while it is open, not right after a failed try, not unasked
+        assert!(!monitor_due(true, true, never));
+        assert!(!monitor_due(true, false, recent));
+        assert!(!monitor_due(false, false, never));
+    }
+
+    #[test]
+    fn the_controls_carry_the_listening_device_and_its_volume() {
+        let c = LiveControls::default();
+        assert_eq!((c.monitor(), c.monitor_volume()), (None, 1.0));
+        c.set_monitor(Some(String::new()));
+        c.set_monitor_volume(1.7);
+        assert_eq!(
+            (c.monitor(), c.monitor_volume()),
+            (Some(String::new()), 1.0)
+        );
+        c.set_monitor_volume(0.25);
+        c.set_monitor(None);
+        assert_eq!((c.monitor(), c.monitor_volume()), (None, 0.25));
     }
 
     #[test]

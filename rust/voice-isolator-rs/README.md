@@ -107,6 +107,10 @@ While a session runs the window shows the microphone's level and, under it, the 
 removed from it ("Ruído removido"): the voice's own level would say nothing, since it is as loud with the
 noise as without. The command line prints the same figure in its status line.
 
+"Ouvir a saída" in the window also plays the output on a second device, with its own volume, to hear what
+applications get. It can be turned on and off while a session runs; a device that is away is looked for
+again every five seconds and the session goes on without it.
+
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
 `economy` 80 ms chunks (19 to 20 %).
