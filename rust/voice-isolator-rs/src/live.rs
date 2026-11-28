@@ -153,6 +153,11 @@ pub struct LiveControls {
     monitor_volume: AtomicU32,
     /// Send silence instead of the voice.
     muted: AtomicBool,
+    /// Send the microphone as it came, not the voice.
+    bypass: AtomicBool,
+    /// How much of what the model removes stays removed, 0 to 1, as the
+    /// bits of an `f32`.
+    intensity: AtomicU32,
 }
 
 impl Default for LiveControls {
@@ -161,6 +166,8 @@ impl Default for LiveControls {
             monitor: Mutex::new(None),
             monitor_volume: AtomicU32::new(1f32.to_bits()),
             muted: AtomicBool::new(false),
+            bypass: AtomicBool::new(false),
+            intensity: AtomicU32::new(1f32.to_bits()),
         }
     }
 }
@@ -196,6 +203,27 @@ impl LiveControls {
 
     pub fn muted(&self) -> bool {
         self.muted.load(Ordering::Relaxed)
+    }
+
+    /// Sends the microphone without processing, with the delay the voice
+    /// has, or the voice again: to hear what the model changes.
+    pub fn set_bypass(&self, bypass: bool) {
+        self.bypass.store(bypass, Ordering::Relaxed);
+    }
+
+    pub fn bypass(&self) -> bool {
+        self.bypass.load(Ordering::Relaxed)
+    }
+
+    /// How much of what the model removes stays removed: 1 is the voice
+    /// alone, 0 the microphone as it came.
+    pub fn set_intensity(&self, intensity: f32) {
+        self.intensity
+            .store(intensity.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn intensity(&self) -> f32 {
+        f32::from_bits(self.intensity.load(Ordering::Relaxed))
     }
 }
 
@@ -311,18 +339,25 @@ impl Removed {
         }
     }
 
-    /// What went into the stream and what came out of that push.
-    pub fn feed(&mut self, input: &[f32], voice: &[f32]) {
+    /// What went into the stream and what came out of that push. Returns,
+    /// for each sample of the voice, the sample of input it was made from
+    /// (silence for those that come out before the first input's).
+    pub fn feed(&mut self, input: &[f32], voice: &[f32]) -> Vec<f32> {
         self.waiting.extend(input);
         let skipped = self.lead.min(voice.len());
         self.lead -= skipped;
+        let mut lined_up = vec![0.0; skipped];
         for v in &voice[skipped..] {
+            // a stream gives out no more than it took: no input left is silence
             let Some(x) = self.waiting.pop_front() else {
                 break;
             };
             self.squares += ((x - v) as f64).powi(2);
             self.count += 1;
+            lined_up.push(x);
         }
+        lined_up.resize(voice.len(), 0.0);
+        lined_up
     }
 
     /// The level of what was removed since the last call (0 when nothing
@@ -336,6 +371,36 @@ impl Removed {
         (self.squares, self.count) = (0.0, 0);
         rms
     }
+}
+
+/// What a session sends on, made of the voice and of the input it came
+/// from (`Removed::feed`): silence when `muted`; the input when `bypass`;
+/// otherwise the voice with part of what was removed put back,
+/// `voice + (1 - intensity) * (input - voice)`. At an intensity of 1 it is
+/// the voice, sample for sample, and at 0 the input.
+pub fn shape(
+    voice: Vec<f32>,
+    input: Vec<f32>,
+    intensity: f32,
+    bypass: bool,
+    muted: bool,
+) -> Vec<f32> {
+    if muted {
+        return vec![0.0; voice.len()];
+    }
+    // the two ends are the samples themselves, not a sum that rounds
+    if bypass || intensity <= 0.0 {
+        return input;
+    }
+    if intensity >= 1.0 {
+        return voice;
+    }
+    let back = 1.0 - intensity;
+    voice
+        .iter()
+        .zip(&input)
+        .map(|(v, x)| v + back * (x - v))
+        .collect()
 }
 
 pub enum LiveEvent {
@@ -1095,12 +1160,16 @@ pub fn run(
             let t = Instant::now();
             let at_model = to_model.push(&chunk);
             let voice = session.push_mono(&at_model)?;
-            removed.feed(&at_model, &voice);
-            // what is sent on: the voice, or silence while muted
-            let mut sent = voice;
-            if opts.controls.muted() {
-                sent.fill(0.0);
-            }
+            let lined_up = removed.feed(&at_model, &voice);
+            // what is sent on: the voice, or what the controls make of it
+            let controls = &opts.controls;
+            let sent = shape(
+                voice,
+                lined_up,
+                controls.intensity(),
+                controls.bypass(),
+                controls.muted(),
+            );
             let at_device = to_device.push(&sent);
             let spent = t.elapsed();
             // the listening device follows the controls: opened when asked
@@ -1249,6 +1318,61 @@ mod tests {
         assert!(!c.muted());
         c.set_muted(true);
         assert!(c.muted());
+        assert_eq!((c.bypass(), c.intensity()), (false, 1.0));
+        c.set_bypass(true);
+        c.set_intensity(-0.5);
+        assert_eq!((c.bypass(), c.intensity()), (true, 0.0));
+    }
+
+    #[test]
+    fn at_full_intensity_the_output_is_the_voice_itself() {
+        let voice = vec![0.25f32, -0.5, 0.123_456_79, 1e-7, -0.999];
+        let input = vec![0.5f32, 0.5, -0.75, 0.3, 0.1];
+        // the same samples, bit for bit: what the session sent before
+        let out = shape(voice.clone(), input.clone(), 1.0, false, false);
+        assert_eq!(
+            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            voice.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        // none of the removal: the input; half of it: half-way
+        assert_eq!(
+            shape(voice.clone(), input.clone(), 0.0, false, false),
+            input
+        );
+        let half = shape(voice.clone(), input.clone(), 0.5, false, false);
+        for ((h, v), x) in half.iter().zip(&voice).zip(&input) {
+            assert!((h - (v + x) / 2.0).abs() < 1e-7);
+        }
+        // a quarter left in: voice + 0.25 * (input - voice)
+        let most = shape(vec![0.0, 1.0], vec![1.0, 0.0], 0.75, false, false);
+        assert_eq!(most, [0.25, 0.75]);
+    }
+
+    #[test]
+    fn bypass_sends_the_input_and_mute_sends_silence() {
+        let (voice, input) = (vec![0.1f32, 0.2, 0.3], vec![0.5f32, 0.6, 0.7]);
+        assert_eq!(shape(voice.clone(), input.clone(), 1.0, true, false), input);
+        assert_eq!(shape(voice.clone(), input.clone(), 0.3, true, false), input);
+        // mute wins over both
+        assert_eq!(
+            shape(voice.clone(), input.clone(), 1.0, true, true),
+            [0.0; 3]
+        );
+        assert_eq!(shape(voice, input, 0.5, false, true), [0.0; 3]);
+    }
+
+    #[test]
+    fn the_input_comes_back_lined_up_with_the_voice() {
+        // a stream three samples late: the voice of input k is sample k + 3
+        let x: Vec<f32> = (1..=8).map(|i| i as f32).collect();
+        let mut removed = Removed::new(3);
+        // two samples out, both before the first input's voice
+        assert_eq!(removed.feed(&x[..4], &[0.0, 0.0]), [0.0, 0.0]);
+        // five more: one of the lead, then the inputs 1 to 4
+        assert_eq!(removed.feed(&x[4..], &[0.0; 5]), [0.0, 1.0, 2.0, 3.0, 4.0]);
+        // a stream that is not late at all
+        let mut removed = Removed::new(0);
+        assert_eq!(removed.feed(&x[..3], &[9.0, 9.0, 9.0]), [1.0, 2.0, 3.0]);
     }
 
     #[test]

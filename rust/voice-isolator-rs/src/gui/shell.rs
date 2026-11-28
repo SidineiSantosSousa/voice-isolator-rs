@@ -13,11 +13,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
+use global_hotkey::hotkey::HotKey;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use voice_isolator::engine::EngineKind;
 
 use super::icon::{self, TrayState};
+use super::options::{HotkeyAction, HotkeyError};
 use super::{lock, model_name, notify, win, Gui, TrayView};
 
 /// How often the state is looked at while nothing else happens.
@@ -86,6 +89,67 @@ impl Items {
             item.set_checked(*kind == view.engine);
         }
         self.quit.set_text(tr("Sair", "Quit"));
+    }
+}
+
+/// The global hotkeys in force. They are registered on this thread, whose
+/// message loop is what delivers them.
+struct Hotkeys {
+    manager: Option<GlobalHotKeyManager>,
+    /// The text each was registered from, and the key it gave.
+    registered: [(String, Option<HotKey>); 3],
+    /// The ids of the keys in force, for the handler to tell them apart.
+    ids: Arc<Mutex<[Option<u32>; 3]>>,
+}
+
+impl Hotkeys {
+    fn new() -> Hotkeys {
+        Hotkeys {
+            manager: GlobalHotKeyManager::new().ok(),
+            registered: Default::default(),
+            ids: Arc::default(),
+        }
+    }
+
+    /// Makes the keys in force the ones `wanted` names. Returns why each
+    /// is not, when anything changed.
+    fn follow(&mut self, wanted: &[String; 3]) -> Option<[Option<HotkeyError>; 3]> {
+        if wanted
+            .iter()
+            .zip(&self.registered)
+            .all(|(text, (was, _))| text == was)
+        {
+            return None;
+        }
+        let mut errors = [None; 3];
+        for (i, text) in wanted.iter().enumerate() {
+            let (was, key) = &mut self.registered[i];
+            if text != was {
+                // the old key goes, whatever comes of the new one
+                if let (Some(manager), Some(old)) = (&self.manager, key.take()) {
+                    let _ = manager.unregister(old);
+                }
+                *was = text.clone();
+                if !text.is_empty() {
+                    match (text.parse::<HotKey>(), &self.manager) {
+                        (Ok(new), Some(manager)) if manager.register(new).is_ok() => {
+                            *key = Some(new)
+                        }
+                        (Ok(_), _) => errors[i] = Some(HotkeyError::Taken),
+                        (Err(_), _) => errors[i] = Some(HotkeyError::Invalid),
+                    }
+                }
+            } else if !text.is_empty() && key.is_none() {
+                // unchanged and still not in force: the same reason as before
+                errors[i] = Some(match text.parse::<HotKey>() {
+                    Ok(_) => HotkeyError::Taken,
+                    Err(_) => HotkeyError::Invalid,
+                });
+            }
+        }
+        let ids = [0, 1, 2].map(|i| self.registered[i].1.map(|key| key.id()));
+        *self.ids.lock().unwrap_or_else(|e| e.into_inner()) = ids;
+        Some(errors)
     }
 }
 
@@ -210,9 +274,41 @@ fn run(
         }));
     }
 
+    // a hotkey acts whatever program is in front, the window hidden or not
+    let mut hotkeys = Hotkeys::new();
+    {
+        let (core, ctx, stale, ids) = (
+            core.clone(),
+            ctx.clone(),
+            stale.clone(),
+            hotkeys.ids.clone(),
+        );
+        GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
+            if event.state() == HotKeyState::Pressed {
+                let which = ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .position(|id| *id == Some(event.id()));
+                if let Some(which) = which {
+                    lock(&core).hotkey(HotkeyAction::ALL[which]);
+                    stale.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+            }
+        }));
+    }
+
     win::pump(TICK, || {
         if stop.load(Ordering::Relaxed) {
             return false;
+        }
+        // the hotkeys follow the options, and the window is told which of
+        // them Windows would not take
+        let wanted = lock(&core).options.hotkeys.clone();
+        if let Some(errors) = hotkeys.follow(&wanted) {
+            lock(&core).hotkey_errors = errors;
+            ctx.request_repaint();
         }
         // another copy of the program was started: it asked for the window
         if instance.as_ref().is_some_and(|i| i.signalled()) {

@@ -42,7 +42,7 @@ use voice_isolator::registry;
 use voice_isolator::session::{LiveSession, SessionMessage, SessionSettings};
 
 use icon::TrayState;
-use options::Options;
+use options::{HotkeyAction, HotkeyError, Options};
 
 const GREEN: Color32 = Color32::from_rgb(70, 190, 110);
 const YELLOW: Color32 = Color32::from_rgb(230, 180, 60);
@@ -168,6 +168,10 @@ struct Gui {
     down: bool,
     /// The lagging processor was told about.
     overload_told: bool,
+    /// Send the microphone as it came, to hear what the filter changes.
+    bypass: bool,
+    /// Why each hotkey that is asked for is not in force, if it is not.
+    hotkey_errors: [Option<HotkeyError>; 3],
 }
 
 fn system_is_portuguese() -> bool {
@@ -256,6 +260,8 @@ impl Gui {
             running_since: None,
             down: false,
             overload_told: false,
+            bypass: false,
+            hotkey_errors: [None; 3],
             portuguese: system_is_portuguese(),
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
@@ -606,6 +612,17 @@ impl Gui {
         self.apply_controls();
     }
 
+    /// What a global hotkey does.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn hotkey(&mut self, action: HotkeyAction) {
+        match action {
+            HotkeyAction::Toggle => self.toggle(),
+            HotkeyAction::Mute => self.muted = !self.muted,
+            HotkeyAction::Bypass => self.bypass = !self.bypass,
+        }
+        self.apply_controls();
+    }
+
     /// What the tray shows now.
     #[cfg_attr(not(windows), allow(dead_code))]
     fn tray_view(&self) -> TrayView {
@@ -622,6 +639,10 @@ impl Gui {
             ),
             Phase::Failed(_) => (TrayState::Failed, self.tr("erro", "error")),
             Phase::Running(_) if self.muted => (TrayState::Muted, self.tr("mudo", "muted")),
+            Phase::Running(_) if self.bypass => (
+                TrayState::Running,
+                self.tr("ligado, sem filtro (desvio)", "on, unfiltered (bypass)"),
+            ),
             Phase::Running(_) if too_slow => {
                 (TrayState::Overloaded, self.tr("sobrecarga", "overloaded"))
             }
@@ -723,6 +744,7 @@ impl Gui {
     /// recording, and must not come out of the headset.
     fn apply_controls(&self) {
         self.controls.set_muted(self.muted);
+        self.controls.set_bypass(self.bypass);
         let rehearsal = self
             .self_check
             .as_ref()
@@ -1302,6 +1324,40 @@ impl Gui {
             "The tries wait 2, 5, 15 and 30 s, then 1 min, and end with the Cancel button. One notification at the fall and one when it is back.",
         ));
         ui.add_space(8.0);
+        ui.strong(self.tr("Atalhos", "Hotkeys"));
+        let names = [
+            self.tr("Ligar/Desligar", "Turn on/off"),
+            self.tr("Silenciar", "Mute"),
+            self.tr("Desvio", "Bypass"),
+        ];
+        egui::Grid::new("hotkeys").num_columns(3).show(ui, |ui| {
+            for (i, name) in names.into_iter().enumerate() {
+                ui.label(name);
+                ui.add_enabled(
+                    cfg!(windows),
+                    egui::TextEdit::singleline(&mut self.options.hotkeys[i])
+                        .desired_width(150.0)
+                        .hint_text("Ctrl+Alt+M"),
+                );
+                match self.hotkey_errors[i] {
+                    Some(HotkeyError::Invalid) => ui.colored_label(
+                        YELLOW,
+                        self.tr("não é uma combinação de teclas", "not a key combination"),
+                    ),
+                    Some(HotkeyError::Taken) => ui.colored_label(
+                        YELLOW,
+                        self.tr("em uso por outro programa", "taken by another program"),
+                    ),
+                    None => ui.label(""),
+                };
+                ui.end_row();
+            }
+        });
+        ui.small(self.tr(
+            "Valem com qualquer programa na frente. Em branco: sem atalho.",
+            "They work whatever program is in front. Blank: no hotkey.",
+        ));
+        ui.add_space(8.0);
         ui.strong(self.tr("Bandeja", "Tray"));
         ui.horizontal_wrapped(|ui| {
             ui.label(self.tr("Ao fechar a janela:", "When the window is closed:"));
@@ -1387,6 +1443,22 @@ impl Gui {
             if clicked {
                 self.toggle();
             }
+            // both act on a running session at once, without restarting it
+            ui.horizontal(|ui| {
+                let (mute, bypass) = (
+                    self.tr("Silenciar", "Mute"),
+                    self.tr("Desvio (sem filtro)", "Bypass (no filter)"),
+                );
+                ui.toggle_value(&mut self.muted, mute).on_hover_text(self.tr(
+                    "Envia silêncio. A sessão continua, e continua sendo o microfone do Windows.",
+                    "Sends silence. The session goes on, and stays the Windows microphone.",
+                ));
+                ui.toggle_value(&mut self.bypass, bypass)
+                    .on_hover_text(self.tr(
+                        "Envia o microfone sem processamento, com o mesmo atraso: para comparar com e sem o filtro.",
+                        "Sends the microphone unprocessed, with the same delay: to compare with and without the filter.",
+                    ));
+            });
             ui.add_space(12.0);
             ui.separator();
             self.status_ui(ui);
@@ -1933,6 +2005,35 @@ mod tests {
         g.request_start(false);
         g.session_fell("the input device stopped".into(), now);
         assert!(matches!(g.phase, Phase::Retrying { .. }) && g.notices.is_empty());
+    }
+
+    #[test]
+    fn the_hotkeys_act_without_ending_the_session() {
+        let mut g = gui();
+        g.hotkey(HotkeyAction::Mute);
+        assert!(g.muted && g.controls.muted());
+        g.hotkey(HotkeyAction::Bypass);
+        assert!(g.bypass && g.controls.bypass());
+        assert!(!g.busy());
+        g.hotkey(HotkeyAction::Mute);
+        g.hotkey(HotkeyAction::Bypass);
+        assert!(!g.controls.muted() && !g.controls.bypass());
+        // the first one is the Start button
+        g.hotkey(HotkeyAction::Toggle);
+        assert!(g.busy());
+        g.hotkey(HotkeyAction::Toggle);
+        assert!(!g.busy());
+        // a hotkey that could not be taken is shown, in either language
+        g.options.hotkeys = ["Ctrl+Alt+L".into(), "not a key".into(), String::new()];
+        g.hotkey_errors = [Some(HotkeyError::Taken), Some(HotkeyError::Invalid), None];
+        g.page = Page::Options;
+        for portuguese in [true, false] {
+            g.portuguese = portuguese;
+            assert!(frame(&mut g) > 0);
+        }
+        let mut again = gui();
+        again.read_settings(&g.settings_text());
+        assert_eq!(again.options.hotkeys, g.options.hotkeys);
     }
 
     #[test]
