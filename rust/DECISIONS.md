@@ -529,6 +529,11 @@ Consequences, and what was not checked:
   Windows-only dependencies; on Linux there is no tray, so closing the window quits.
 - The binaries grew (the tray, hotkey and notification crates); listening on speakers feeds the
   microphone back, which the hover text says.
+- The hotkey fields of the options page were about 45 points wide in the 1.2.0 package: a text field in a
+  grid is as narrow as its column. It was found when the pictures of the README were taken, the day after
+  the release, and is fixed in the source since (the fields are sized by hand); the package is unchanged.
+  The pictures are the program's own, in a pose (`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO`): made-up device
+  names, no session, nothing read from or written to the settings.
 
 Checklist for a person at a real Windows (each line: do, then expect):
 1. Close the window with a session on. Expect: the icon stays, green; applications still record the voice;

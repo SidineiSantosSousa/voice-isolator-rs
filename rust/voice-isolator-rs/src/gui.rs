@@ -176,6 +176,9 @@ struct Gui {
     hotkey_errors: [Option<HotkeyError>; 3],
     /// The state last written to the log: a line is written when it changes.
     logged: String,
+    /// The state to show for a picture of the documentation, with made-up
+    /// devices and no session (`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO`).
+    demo: Option<String>,
 }
 
 fn system_is_portuguese() -> bool {
@@ -267,6 +270,7 @@ impl Gui {
             bypass: false,
             hotkey_errors: [None; 3],
             logged: String::new(),
+            demo: None,
             portuguese: system_is_portuguese(),
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
@@ -299,7 +303,113 @@ impl Gui {
         }
     }
 
+    /// The window for a picture of the documentation: devices with generic
+    /// names in place of the machine's, the state `demo` names, the language
+    /// `VOICE_ISOLATOR_GUI_SELFCHECK_LANG` says. Nothing is read from the
+    /// settings, nothing is saved, and no session is started.
+    fn for_a_picture(demo: String) -> Gui {
+        const MICROPHONE: &str = "Microphone (Wireless Headset)";
+        const CABLE: (&str, &str) = (
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "CABLE Output (VB-Audio Virtual Cable)",
+        );
+        let devices = AudioDevices {
+            inputs: vec![MICROPHONE.into(), CABLE.1.into()],
+            default_input: Some(MICROPHONE.into()),
+            outputs: vec![
+                "Headphones (Wireless Headset)".into(),
+                CABLE.0.into(),
+                "Speakers (High Definition Audio)".into(),
+            ],
+            default_output: Some("Headphones (Wireless Headset)".into()),
+            cables: vec![(CABLE.0.into(), CABLE.1.into(), true)],
+        };
+        let processors = vec![
+            ("cpu".to_string(), "CPU (16 threads)".to_string()),
+            (
+                "rocm:0".to_string(),
+                "GPU 0 - AMD Radeon RX 7900 XT".to_string(),
+            ),
+            (
+                "rocm:1".to_string(),
+                "GPU 1 - AMD Radeon(TM) Graphics".to_string(),
+            ),
+        ];
+        let mut gui = Gui::with(devices, None, processors);
+        gui.portuguese =
+            std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_LANG").is_ok_and(|l| l == "pt");
+        gui.self_check = SelfCheck::from_env();
+        match demo.as_str() {
+            "running" => {
+                gui.want_running = true;
+                gui.listen = true;
+                gui.listen_volume = 0.6;
+            }
+            "waiting" => {
+                gui.want_running = true;
+                gui.input = MICROPHONE.into();
+                gui.devices.inputs.retain(|n| n != MICROPHONE);
+                gui.devices.default_input = None;
+            }
+            "options" => {
+                gui.page = Page::Options;
+                gui.starts_with_windows = true;
+                gui.options.auto_start = true;
+                gui.options.hotkeys = ["Ctrl+Alt+L".into(), "Ctrl+Alt+M".into(), String::new()];
+            }
+            _ => {}
+        }
+        gui.demo = Some(demo);
+        gui
+    }
+
+    /// What a picture of the documentation shows of a session: set at every
+    /// frame, since nothing is running to report it.
+    fn pose(&mut self) {
+        match self.demo.as_deref() {
+            Some("running") => {
+                self.phase = Phase::Running(Box::new(LiveInfo {
+                    input: "Microphone (Wireless Headset)".into(),
+                    input_rate: 48_000,
+                    input_channels: 1,
+                    output: "CABLE Input (VB-Audio Virtual Cable)".into(),
+                    output_rate: 48_000,
+                    output_channels: 2,
+                    processor: "rocm:0 (AMD Radeon RX 7900 XT)".into(),
+                    algorithmic_latency_ms: 43.0,
+                    microphone: Some("CABLE Output (VB-Audio Virtual Cable)".into()),
+                }));
+                self.status = Some(LiveStatus {
+                    load: 0.24,
+                    queue_ms: 62.0,
+                    chunk_ms: 40.0,
+                    gaps: 0,
+                    dropped_input_s: 0.0,
+                    dropped_output_s: 0.0,
+                    input_peak: 0.25,
+                    output_peak: 0.2,
+                    removed_rms: 0.028,
+                    listening: Some(true),
+                    verdict: Verdict::Ok,
+                });
+                self.input_level = meter(0.25);
+                self.removed_level = meter(0.028);
+                self.removed_db = decibels(0.028);
+            }
+            Some("waiting") => {
+                self.phase = Phase::Waiting("Microphone (Wireless Headset)".into());
+            }
+            _ => {}
+        }
+    }
+
     fn new() -> Gui {
+        if let Some(demo) = std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_DEMO")
+            .ok()
+            .filter(|d| !d.is_empty())
+        {
+            return Gui::for_a_picture(demo);
+        }
         // a session that Windows ended under it (a shutdown, a kill) left the
         // cable as the default microphone: put the real one back before the
         // devices are listed, not only when a session is started
@@ -419,8 +529,9 @@ impl Gui {
     }
 
     fn save_settings(&self) {
-        // a test never touches the file of the person at the keyboard
-        if cfg!(test) {
+        // a test never touches the file of the person at the keyboard, nor
+        // does a picture of the documentation
+        if cfg!(test) || self.demo.is_some() {
             return;
         }
         let text = self.settings_text();
@@ -1187,7 +1298,13 @@ impl Gui {
         let elapsed = check.begun.elapsed().as_secs_f64();
         let start_now = !check.started;
         check.started = true;
-        let wait = if check.press_switch { 16.0 } else { 9.0 };
+        // a picture of the documentation has no session to wait for
+        let posed = self.demo.is_some();
+        let wait = match (posed, check.press_switch) {
+            (true, _) => 1.5,
+            (false, true) => 16.0,
+            (false, false) => 9.0,
+        };
         let request_now = !check.requested
             && (elapsed > wait || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_))));
         let press_now = check.press_switch
@@ -1204,7 +1321,7 @@ impl Gui {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
         }
         let png = check.png.clone();
-        if start_now {
+        if start_now && !posed {
             self.start();
         }
         if press_now {
@@ -1259,7 +1376,7 @@ impl Gui {
         self.apply_controls();
         // the log has a line for each change of state
         let state = self.state_for_the_log();
-        if state != self.logged {
+        if state != self.logged && self.demo.is_none() {
             log::write(&state);
             self.logged = state;
         }
@@ -1311,6 +1428,7 @@ impl Gui {
         // the meters fall back between reports
         self.input_level *= 0.92;
         self.removed_level *= 0.92;
+        self.pose();
         egui::CentralPanel::default().show(ctx, |ui| {
             // a window made small scrolls instead of cutting its last rows
             egui::ScrollArea::vertical()
@@ -1451,12 +1569,15 @@ impl Gui {
         egui::Grid::new("hotkeys").num_columns(3).show(ui, |ui| {
             for (i, name) in names.into_iter().enumerate() {
                 ui.label(name);
-                ui.add_enabled(
-                    cfg!(windows),
-                    egui::TextEdit::singleline(&mut self.options.hotkeys[i])
-                        .desired_width(150.0)
-                        .hint_text("Ctrl+Alt+M"),
-                );
+                // sized by hand: in a grid a text field is as narrow as its
+                // column, and its column as narrow as the field
+                ui.add_enabled_ui(cfg!(windows), |ui| {
+                    ui.add_sized(
+                        [170.0, 20.0],
+                        egui::TextEdit::singleline(&mut self.options.hotkeys[i])
+                            .hint_text("Ctrl+Alt+M"),
+                    );
+                });
                 match self.hotkey_errors[i] {
                     Some(HotkeyError::Invalid) => ui.colored_label(
                         YELLOW,
@@ -1876,6 +1997,34 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    // the pictures of the documentation: the tray icon in each of its
+    // states, side by side, and nothing else (before a copy that is running
+    // is looked for: this is not one)
+    if let Some(png) = std::env::var("VOICE_ISOLATOR_GUI_ICONS")
+        .ok()
+        .filter(|p| !p.is_empty())
+    {
+        let (size, gap) = (64usize, 24usize);
+        let states = [
+            TrayState::Stopped,
+            TrayState::Running,
+            TrayState::Waiting,
+            TrayState::Failed,
+            TrayState::Overloaded,
+            TrayState::Muted,
+        ];
+        let width = states.len() * size + (states.len() - 1) * gap;
+        let mut strip = vec![0u8; width * size * 4];
+        for (i, state) in states.into_iter().enumerate() {
+            let icon = icon::rgba(state, size as u32);
+            for row in 0..size {
+                let at = (row * width + i * (size + gap)) * 4;
+                strip[at..at + size * 4].copy_from_slice(&icon[row * size * 4..][..size * 4]);
+            }
+        }
+        let _ = write_png(&png, width, size, &strip);
+        return Ok(());
+    }
     // the self-check is a window on its own: no tray, nothing kept running,
     // and it runs beside a copy of the program that is in use
     let self_check = std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK").is_some();
@@ -1898,11 +2047,14 @@ fn main() -> eframe::Result {
             }
         }
     }
-    log::write(&format!(
-        "voice-isolate-gui {} started{}",
-        env!("CARGO_PKG_VERSION"),
-        if minimized { " for the tray" } else { "" }
-    ));
+    let posed = std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK_DEMO").is_some();
+    if !posed {
+        log::write(&format!(
+            "voice-isolate-gui {} started{}",
+            env!("CARGO_PKG_VERSION"),
+            if minimized { " for the tray" } else { "" }
+        ));
+    }
     let picture = egui::IconData {
         rgba: icon::rgba(TrayState::Running, 64),
         width: 64,
@@ -1911,7 +2063,12 @@ fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Voice Isolator")
         .with_icon(Arc::new(picture))
-        .with_inner_size([540.0, 540.0])
+        // a picture of the documentation shows the whole page
+        .with_inner_size(if posed {
+            [560.0, 600.0]
+        } else {
+            [540.0, 540.0]
+        })
         .with_min_inner_size([460.0, 400.0])
         // the self-check must not take the focus from whatever is in front
         .with_active(!self_check);
@@ -2328,6 +2485,30 @@ mod tests {
             g.state_for_the_log(),
             "fell (the input device stopped); trying again, failure 3"
         );
+    }
+
+    #[test]
+    fn the_poses_for_the_pictures_draw_without_a_session() {
+        for pose in ["running", "stopped", "waiting", "options"] {
+            let mut g = Gui::for_a_picture(pose.to_string());
+            for portuguese in [true, false] {
+                g.portuguese = portuguese;
+                assert!(frame(&mut g) > 0);
+            }
+            assert!(g.session.is_none() && g.notices.is_empty());
+            match pose {
+                "running" => assert!(matches!(g.phase, Phase::Running(_)) && g.busy()),
+                "waiting" => assert!(matches!(g.phase, Phase::Waiting(_)) && g.busy()),
+                "options" => assert!(g.page == Page::Options && !g.busy()),
+                _ => assert!(matches!(g.phase, Phase::Idle) && !g.busy()),
+            }
+            // the names are made up: nothing of the machine is in a picture
+            assert!(g
+                .devices
+                .inputs
+                .iter()
+                .all(|n| n.contains("Headset") || n.contains("CABLE")));
+        }
     }
 
     #[test]

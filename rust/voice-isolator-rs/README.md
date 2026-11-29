@@ -55,6 +55,130 @@ graphics driver and VB-CABLE are not in it. A built package is attached to the r
 powershell -ExecutionPolicy Bypass -File ..\installer\build-msi.ps1
 ```
 
+## The window
+
+`voice-isolate-gui` is the live mode as a program that stays in the tray: pick a microphone, a model and a
+processor, press Start, and applications record your voice without the noise. Labels are in Portuguese or
+English, after the system's language, with a switch in the corner.
+
+<p align="center">
+  <img src="docs/gui/running-en.png" alt="The main page with a session running: devices, model, processor, the Stop button, and bars for the microphone, the noise removed and the load" width="49%">
+  <img src="docs/gui/options-en.png" alt="The options page: startup, tray, recovery, hotkeys and audio" width="49%">
+</p>
+
+<details>
+<summary>Em português</summary>
+<p align="center">
+  <img src="docs/gui/running-pt.png" alt="A página principal com uma sessão ligada" width="49%">
+  <img src="docs/gui/options-pt.png" alt="A página de opções" width="49%">
+</p>
+</details>
+
+The device names in these pictures are made up; everything else is the program as it draws itself
+(see [Pictures](#pictures)).
+
+### Main page
+
+| In the window | What it does |
+| --- | --- |
+| **Input device** | The microphone to clean. "Use default" follows the Windows default. |
+| **Output device** | Where the clean voice is played, when it is not the Windows microphone. |
+| **Use as the Windows microphone** | Plays the voice into a virtual audio cable ([VB-CABLE](https://vb-audio.com/Cable/)) and makes the cable's recording side the default Windows microphone, so Discord, Teams, OBS and the like record the clean voice. Your own microphone is the default again when the session ends. |
+| **Listen to the output** | Also plays the voice on a second device (your headset), with its own volume, to hear what applications get. It can be turned on and off with a session running. Use headphones: speakers feed the microphone back. |
+| **Model** | *Voice Isolator*: this project's model, 48 kHz, isolates the voice from noise, music and other voices; needs a fast GPU. *DTLN*: light noise suppression, 16 kHz, any processor. *DeepFilterNet3*: light noise suppression, 48 kHz, best on the CPU. |
+| **Processor** | The CPU, or one of the AMD GPUs found (`GPU 0`, `GPU 1`, ...). |
+| **Look-ahead** | 0, 20 or 40 ms of future audio for the Voice Isolator: more delay for a little more quality. |
+| **GPU use** | *Least delay* (chunks from 10 ms), *Balanced* (40 ms, the default), *Economy* (80 ms): less use of the processor for more delay. *Quality* (20 ms of look-ahead) and *Max quality* (the offline model over a sliding window, about 0.8 s behind) are the Voice Isolator's alone. |
+| **Start / Stop / Cancel** | Starts the session with these choices, ends it, or gives up on a start or a wait. The choices cannot be changed while a session is on. |
+| **Mute** | Sends silence. The session goes on and stays the Windows microphone. |
+| **Bypass (no filter)** | Sends the microphone unprocessed, with the same delay: to compare with and without the filter. |
+| **Refresh devices**, **PT / EN** | Lists the audio devices again; switches the language. |
+
+Under the button, while a session runs:
+
+| Shown | Meaning |
+| --- | --- |
+| The status line | What the session is: stopped, loading, running (and which device is now the Windows microphone), waiting for a device, fallen and about to be tried again, or the error it ended with. |
+| **Microphone** | The level coming in. |
+| **Noise removed** | The level of what is being taken out of the microphone, in dB. It rises with the noise, stays up while you speak over it, and is empty on a clean or muted microphone. |
+| **Load** | Processing time over audio time. Above 100 % the processor cannot keep up: the window says so and, for the Voice Isolator, offers to switch to the light model. |
+| The last line | The processor in use, the delay from microphone to output, and the size of the chunks. |
+
+<p align="center">
+  <img src="docs/gui/waiting-en.png" alt="The main page waiting for a microphone that is not there: its name marked unavailable, and 'Waiting for Microphone (Wireless Headset)…' under the Cancel button" width="49%">
+</p>
+
+When the microphone, the cable, the output or the GPU that was chosen is not there (a wireless headset that
+is off, a driver not up yet at sign-in), the program waits for it, says what it is waiting for and looks
+again every three seconds. It does not take another microphone, or the CPU, in its place.
+
+### Options page
+
+Each option is one line of `gui-settings.txt`, saved as it is changed.
+
+| Group | Option | What it does |
+| --- | --- | --- |
+| Startup | **Start with Windows** | Adds the program to the user's `Run` key (no administrator rights). The box shows what Windows will do, also when the item was turned off in Settings > Apps > Startup. |
+| | **When started with Windows, open in the tray only** | Starts without showing the window (`--minimized`). |
+| | **Turn on automatically when opened** | Starts the session with the saved choices. |
+| Tray | **When the window is closed** | *Minimize to the tray* (the default) or *Quit*. |
+| | **Minimize to the tray when minimized** | Minimizing hides the window too. |
+| Recovery | **Start the session again if it falls** | After a device was unplugged, the computer woke from sleep or the GPU was lost: tries again after 2, 5, 15 and 30 s, then every minute. Cancel ends the tries. |
+| | **Notify of errors** | A Windows notification when the session falls, when it is back, when it stops for good and when the processor starts to lag. |
+| Hotkeys | **Turn on/off**, **Mute**, **Bypass** | Key combinations that work whatever program is in front, written as `Ctrl+Alt+M`. Blank (the default) is none. One that another program holds is said beside its field. |
+| Audio | **Strength of the removal** | 0 to 100 %. At 100 %, the default, the output is the voice alone; less puts part of what was removed back, which sounds more natural where there is little noise. |
+| | **High priority** | Runs the process at a high priority in Windows. |
+| | **Open the log folder** | `voice-isolate-gui.log` has a line, with date and time, for each change of state: what to read when something went wrong with the window hidden. |
+| | **Restore defaults** | Resets this page. Devices, model and processor stay. |
+
+### In the tray
+
+Closing the window hides it: the session goes on and stays the Windows microphone. The icon by the clock
+shows the state, and its tooltip the model, the processor and the load.
+
+<p align="center">
+  <img src="docs/gui/icons.png" alt="The tray icon in its six states" width="378">
+</p>
+
+From left to right: stopped, on, starting or waiting, error, overloaded (the processor does not keep up),
+muted.
+
+| On the icon (the menu is in the window's language) | What it does |
+| --- | --- |
+| Left click | Shows the window. |
+| **Open** (Abrir) | The same. |
+| **Turn on / Turn off** (Ligar / Desligar) | Starts or ends the session, with the window hidden or not. |
+| **Mute** (Silenciar) | Sends silence, as the button of the window. |
+| **Model** (Modelo) | Chooses the model; a running session is restarted with it. |
+| **Quit** (Sair) | Ends the session, restores your microphone as the Windows default and closes the program. With the close button set to minimize, this is how the program is closed. |
+
+Starting the program again while it is in the tray shows the window of the one that is running.
+
+### From the command line
+
+```sh
+voice-isolate-gui                # the window
+voice-isolate-gui --minimized    # in the tray only: what "start with Windows" runs
+voice-isolate-gui --quit         # ask the running copy to leave, and wait until it has
+voice-isolate-gui --unregister   # remove what the program wrote in the registry (the uninstaller runs it)
+```
+
+The settings (`gui-settings.txt`) and the log are in `%LOCALAPPDATA%\voice-isolator-rs`.
+
+### Pictures
+
+The pictures above are taken by the program, which opens without taking the focus, draws one state with
+made-up device names and no session, saves the picture and closes:
+
+```sh
+VOICE_ISOLATOR_GUI_SELFCHECK=running.png VOICE_ISOLATOR_GUI_SELFCHECK_DEMO=running voice-isolate-gui
+VOICE_ISOLATOR_GUI_ICONS=icons.png voice-isolate-gui     # the tray icon in its six states
+```
+
+`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO` takes `running`, `stopped`, `waiting` or `options`, and
+`VOICE_ISOLATOR_GUI_SELFCHECK_LANG` takes `pt` or `en`. Without `_DEMO` the same switch is the window's
+end-to-end check: it runs a real session and pictures it.
+
 ## ROCm / HIP
 
 Install the AMD HIP SDK (Windows) or ROCm (Linux). At run time the binary loads `amdhip64`, `hiprtc` and
@@ -103,33 +227,7 @@ scale-invariant signal-to-distortion ratio over 12 mixes of clean speech and the
 (`examples/quality_probe.rs`): 20.26 dB for the realtime model, 20.59 with `quality`, 21.41 with
 `max-quality`, 21.56 for the offline model given the whole clip.
 
-While a session runs the window shows the microphone's level and, under it, the level of what is being
-removed from it ("Ruído removido"): the voice's own level would say nothing, since it is as loud with the
-noise as without. The command line prints the same figure in its status line.
-
-"Ouvir a saída" in the window also plays the output on a second device, with its own volume, to hear what
-applications get. It can be turned on and off while a session runs; a device that is away is looked for
-again every five seconds and the session goes on without it.
-
-### The window as a program that stays running
-
-`voice-isolate-gui` lives in the tray. Closing its window hides it (the session and the Windows microphone
-stay as they are); the icon shows the state, a click brings the window back, and its menu turns the
-session on and off, mutes, chooses the model and quits. Only "Sair" ends it. The page "Opções" has the
-rest, each a line of `gui-settings.txt`:
-
-| Group | Options |
-| --- | --- |
-| Inicialização | start with Windows (a value under the user's `Run` key), open in the tray only (`--minimized`), turn on when opened |
-| Bandeja | what the close button does; minimize to the tray |
-| Recuperação | start the session again when it falls (after 2, 5, 15, 30 s, then every minute); Windows notifications |
-| Atalhos | global hotkeys for on/off, mute and bypass, off by default |
-| Áudio | strength of the removal (100 % is the voice alone, as before); high priority |
-
-When the saved microphone, the cable or the GPU is not there (a wireless headset that is off, a driver not
-up yet at sign-in) the program waits for it and says so; it does not take another microphone or the CPU
-instead. A second copy of the program shows the first one's window and leaves. A log,
-`voice-isolate-gui.log` in the cache folder, has a line for each change of state.
+The window has all of this, and more that only a window has: see [The window](#the-window).
 
 `--live-gpu-use` ("Uso da GPU" in the window) trades GPU use for delay: `responsive` takes the smallest chunk
 the load allows (about 34 to 41 % load on an RX 7900 XT), `balanced` 40 ms chunks (the default, 23 to 26 %),
@@ -147,8 +245,7 @@ driver create a microphone, so `--as-microphone` needs a virtual audio cable (fo
 [VB-CABLE](https://vb-audio.com/Cable/)): the voice is played into the cable ("CABLE Input") and the cable's
 recording side ("CABLE Output") becomes the default Windows microphone until the session ends, when the previous
 one is restored; closing the window restores it too, and a session that was killed is undone by the next live
-run. `voice-isolate-gui` offers the same choices in a window (input, output or "use as the Windows microphone",
-processor, look-ahead) with level meters, the load and the delay.
+run.
 
 The loop processes 10, 20 or 40 ms at a time, chosen from the load it measures (`--live-chunk-ms` pins it): on
 an RX 7900 XT shared with a game at 92% GPU it holds about 50% of real time in 20 ms chunks, with a delay of
