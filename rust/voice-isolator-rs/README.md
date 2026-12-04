@@ -120,7 +120,7 @@ model (the default, the one made for recordings), or a light noise suppressor. A
 meanwhile.
 
 <p align="center">
-  <img src="docs/gui/files-en.png" alt="The Files page: a place to drop files, the processor, where to save, and a queue with one file done, one at 62 %, two waiting" width="49%">
+  <img src="docs/gui/files-en.png" alt="The Files page: a place to drop files, the model, the processor, where to save, and a queue with one file done, one at 62 %, two waiting" width="49%">
 </p>
 
 <details>
