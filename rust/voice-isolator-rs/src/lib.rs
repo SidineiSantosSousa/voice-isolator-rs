@@ -23,6 +23,7 @@ pub mod isolator;
 pub mod live;
 pub mod model;
 pub mod onnx;
+mod opus_dec;
 pub mod registry;
 pub mod resample;
 pub mod session;

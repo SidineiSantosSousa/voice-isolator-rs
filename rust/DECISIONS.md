@@ -565,3 +565,72 @@ Checklist for a person at a real Windows (each line: do, then expect):
 12. Remove the program with a session on and "Iniciar com o Windows" ticked from the window itself (the
     script wrote the value as the program would). Expect: the program leaves by itself, the microphone is
     the real one, the item is gone from Settings > Apps > Startup, the settings folder stays.
+
+## ADR-024: A Files page: the voice of recordings and videos, dropped or picked, and version 1.3.0
+Status: accepted (2026-12-04)
+Context: the user asked for the voice of audio and video files (mp4, ogg and the like) to be isolated in
+the window, by dragging them onto it or picking them, and then for the model to be chosen there. The
+command line already isolated WAV, FLAC, MP3 and Ogg Vorbis files; the window only ran live sessions.
+Decision:
+- **The page.** A third tab, "Arquivos", between "Principal" and "Opções": a place to drop files (a drop
+  on any page goes there, with a cover over the window while files are dragged over it), "Escolher
+  arquivos…" (the system's dialog, `rfd`, owned by the window through eframe's `Frame`, shown from a thread
+  of its own so the window goes on drawing), the model, the processor, where to save (beside each file, or
+  a folder), the background on or off, and the queue: each file waiting, reading, isolating (with how far
+  and the audio's length), writing, done (Ouvir, Mostrar na pasta, Fundo), failed with its error, or
+  cancelled. A dropped folder gives the files directly in it, not those of its subfolders nor the results
+  of an earlier run; one that gives none says so. A live session goes on meanwhile.
+- **The model.** The Voice Isolator's offline model by default: it is made for whole recordings, is the
+  best, and is the only one that takes a voice out of music. DTLN and DeepFilterNet3 can be chosen
+  instead; they run over the file as their live stream does, at their own rate, in one-second pieces (a
+  step of the progress and a point where Cancel is seen), followed by silence enough to bring out the last
+  of the voice, the stream's lead taken off the front, and the voice resampled back to the file's rate and
+  length (`gui/files.rs::through_stream`). The page's model and processor are its own, saved
+  (`files_model`, `files_processor`), apart from the live session's. One thread (`gui/files.rs`) takes the
+  files one at a time and keeps its model until another model or processor is asked for, or until it has
+  been idle for five minutes; the model held is let go before another is loaded, since two may not fit on
+  one GPU.
+- **Reading** (`audio::load_audio_observed`). symphonia gains AAC, ALAC, MP2, MP4/MOV, Matroska/WebM, AIFF,
+  CAF and ADPCM; Opus, which symphonia 0.5 does not decode, comes from `opus-pure` (a Rust port of libopus,
+  BSD-3-Clause) behind symphonia's decoder interface (`opus_dec.rs`), with its pre-skip, its output gain
+  and its end trim. The track decoded is the default one when it can be, otherwise the first that can: a
+  video's default track is often its picture. The rate is the decoder's, not the container's (HE-AAC
+  decodes at its core rate, Opus always at 48 kHz). Channels are averaged packet by packet, bit for bit as
+  before. The progress is the furthest byte read. Raw AAC (ADTS) is probed only for a file named `.aac`:
+  its two-byte marker can come before the first frame of an MP3, which it would then claim. A file cut
+  short gives what it holds up to the cut, once something was decoded (Matroska reports a cut as a decode
+  error). A track of a codec symphonia does not know (AC-3, E-AC-3, DTS) is named as such. The command
+  line reads the same formats; its folder mode keeps the extensions of the Python package.
+- **Isolating** (`isolator::isolate_observed`, `model::enhance_observed`): the offline path with a report
+  after each window of the model and a way to stop between two; `isolate` is it with a report that never
+  stops, so its output is unchanged, bit for bit.
+- **Writing.** Float WAV, mono, at the input's rate: the voice plus the background is the input, sample
+  for sample; a voice may peak above 1, and float keeps it. `<stem>_clean.wav` and
+  `<stem>_clean_background.wav`, the command line's names. **Nothing is overwritten**: each file is written
+  under a staged name beside its place (`.partial-…`), then put in place by a hard link, which fails if a
+  file appeared there meanwhile (on drives without links, a name reserved with `create_new`, then a
+  rename); a name in use moves both files to the next number, ` (2)`, ` (3)`. A staged file is removed when
+  its writing fails, staged files are never taken as sources, a stem is cut so that the longest name fits
+  in 255 characters, and at closing the window waits up to 20 s for a file being written to be finished.
+  A file longer than a WAV can hold (about 6 hours at 48 kHz) is refused before it is isolated.
+Review: an adversarial review (four reviewers, each finding checked by a fifth agent) confirmed eleven
+findings, all fixed: MP3 files with the ADTS marker in front of their first frame, which had loaded before;
+a cut Matroska refused whole; staged files left by a failed write or by closing while writing, and then
+taken as sources; the model shown as loading forever after a failed load; the dialogs' start folder
+looked at on the window's thread (an unreachable network folder froze the window and the tray); a
+read-only folder reported as "no free staging name"; a long name whose background did not fit; a dropped
+folder with nothing in it that said nothing; AC-3 audio reported as no audio. Eight were refuted.
+Checks: `tests/media.rs` (MP4 and MKV with the video first, M4A, HE-AAC, Ogg Opus at 48 and 16 kHz, a voice
+note of one page, stereo Opus, Opus in WebM with VP9 first, the progress and a stop, a file that is not
+audio, an MP3 behind the ADTS marker, which fails without the fix, a Matroska cut at 50, 80 and 99 %, an
+AC-3 track, a folder that cannot be written in); `tests/observed.rs` (the observed path equals `isolate`
+bit for bit, a stop at the first window, two passes); unit tests of the names, of the writing (the two
+files add up to the input, nothing is overwritten, a name taken meanwhile is not replaced), of the page in
+both languages with every state and every model, and of its settings. Driven through the window's
+self-check (`VOICE_ISOLATOR_GUI_SELFCHECK_FILES`, with `…_FILES_MODEL` and `…_FILES_PROCESSOR`), on real
+files: an MP4 and an MKV with the video first, a WhatsApp-like Ogg Opus, a WAV, an HE-AAC M4A, a folder,
+a broken MP4 (failed, with its reason), a second run (` (2)` names), and each model; the light models'
+voice lines up with the input (no lag by cross-correlation) at its length. A song of 167 s (MP3, 44.1 kHz,
+stereo) took, file read and written included: the Voice Isolator 17.6 s on the RX 7900 XT, DTLN 4.8 s on
+it, DeepFilterNet3 11.1 s on the CPU; the Voice Isolator's voice is the same, bit for bit, before and
+after the review's fixes.

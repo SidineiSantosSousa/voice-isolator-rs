@@ -861,6 +861,20 @@ impl Network {
         chunk_seconds: Option<f64>,
         overlap_seconds: Option<f64>,
     ) -> Result<Vec<Vec<f32>>> {
+        let all = self.enhance_observed(audio, chunk_seconds, overlap_seconds, &mut |_| true)?;
+        Ok(all.expect("an observer that never stops"))
+    }
+
+    /// `enhance`, telling `observe` how much of the audio is done (0 to 1)
+    /// after each window, and stopping when it returns false: then `None`.
+    /// The windows and the sums are `enhance`'s, so the output is the same.
+    pub fn enhance_observed(
+        &self,
+        audio: &[Vec<f32>],
+        chunk_seconds: Option<f64>,
+        overlap_seconds: Option<f64>,
+        observe: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<Option<Vec<Vec<f32>>>> {
         let (chunk, overlap) = window_samples(
             chunk_seconds.unwrap_or(self.config.chunk_seconds),
             overlap_seconds.unwrap_or(self.config.overlap_seconds),
@@ -869,7 +883,8 @@ impl Network {
         )?;
         let n = audio[0].len();
         if n <= chunk {
-            return self.forward(audio);
+            let out = self.forward(audio)?;
+            return Ok(observe(1.0).then_some(out));
         }
         let mut out = vec![vec![0f32; n]; audio.len()];
         let mut weight = vec![0f32; n];
@@ -902,13 +917,16 @@ impl Network {
             for i in 0..chunk {
                 weight[start + i] += w[i];
             }
+            if !observe((index + 1) as f64 / starts.len() as f64) {
+                return Ok(None);
+            }
         }
         for o in out.iter_mut() {
             for (v, wt) in o.iter_mut().zip(&weight) {
                 *v /= wt.max(1e-6);
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 }
 

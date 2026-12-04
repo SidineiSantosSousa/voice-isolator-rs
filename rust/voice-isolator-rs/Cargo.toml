@@ -1,6 +1,6 @@
 [package]
 name = "voice-isolator-rs"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust port of Inworld Voice Isolator: 48 kHz voice isolation, offline or streaming, on the CPU or an AMD GPU through ROCm/HIP."
@@ -31,7 +31,17 @@ rayon = "1"
 realfft = "3"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
-symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis", "wav", "pcm"] }
+# audio files, and the audio of video files: MP4/M4A/MOV (AAC, ALAC),
+# Matroska/WebM, AIFF, CAF, ADPCM WAV, MPEG-2 audio; Opus has its own decoder
+symphonia = { version = "0.5", default-features = false, features = ["flac", "mp3", "ogg", "vorbis", "wav", "pcm", "aac", "alac", "isomp4", "mkv", "aiff", "caf", "adpcm", "mp2"] }
+# Opus (WhatsApp voice notes, .opus, most WebM), in pure Rust: src/opus_dec.rs
+opus-pure = "0.2.6"
+# symphonia's ID3v2 reader, for a probe of its formats without raw AAC
+# (`audio::probe_for`); a part of symphonia, already compiled in by it
+symphonia-metadata = "0.5"
+# the window's "open files" and "choose folder" dialogs; on Linux through the
+# desktop portal, with nothing linked at build time
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 ureq = "2"
 cpal = "0.15"
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }

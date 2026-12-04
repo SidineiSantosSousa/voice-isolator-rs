@@ -10,10 +10,18 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "gui/dialog.rs"]
+mod dialog;
+#[path = "gui/files.rs"]
+mod files;
+#[path = "gui/files_page.rs"]
+mod files_page;
 #[path = "gui/icon.rs"]
 mod icon;
 #[path = "gui/log.rs"]
 mod log;
+#[path = "gui/naming.rs"]
+mod naming;
 #[cfg(windows)]
 #[path = "gui/notify.rs"]
 mod notify;
@@ -30,6 +38,7 @@ mod supervise;
 #[path = "gui/win.rs"]
 mod win;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -58,6 +67,8 @@ type Wake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Main,
+    /// Isolating the voice of recordings and videos.
+    Files,
     Options,
 }
 
@@ -179,6 +190,11 @@ struct Gui {
     /// The state to show for a picture of the documentation, with made-up
     /// devices and no session (`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO`).
     demo: Option<String>,
+    /// The Files page: its queue and its choices.
+    files: files_page::FileQueue,
+    /// A file dialog owned by the window, for the Files page to clone; set
+    /// at the first frame, from eframe's `Frame`.
+    dialog_parent: Option<rfd::FileDialog>,
 }
 
 fn system_is_portuguese() -> bool {
@@ -254,7 +270,10 @@ impl Gui {
         // a GPU when there is one; the cable as the microphone when there is one
         let processor = usize::from(processors.len() > 1);
         let cable = devices.cables.iter().any(|c| c.2);
+        let files_processor = processors[processor.min(processors.len() - 1)].0.clone();
         Gui {
+            files: files_page::FileQueue::new(files_processor),
+            dialog_parent: None,
             available: processors.iter().map(|p| p.0.clone()).collect(),
             want_running: false,
             next_attempt: None,
@@ -356,6 +375,41 @@ impl Gui {
                 gui.starts_with_windows = true;
                 gui.options.auto_start = true;
                 gui.options.hotkeys = ["Ctrl+Alt+L".into(), "Ctrl+Alt+M".into(), String::new()];
+            }
+            "files" => {
+                use files::{Job, JobState};
+                gui.page = Page::Files;
+                gui.files.model = files_page::ModelState::Loaded(
+                    "Voice Isolator, rocm:0 (AMD Radeon RX 7900 XT)".into(),
+                );
+                let folder = PathBuf::from("C:/Users/Me/Videos");
+                let job = |id, name: &str, state| Job {
+                    id,
+                    source: folder.join(name),
+                    state,
+                };
+                gui.files.jobs = vec![
+                    job(
+                        0,
+                        "WhatsApp Audio 2026-12-01.ogg",
+                        JobState::Done {
+                            voice: folder.join("WhatsApp Audio 2026-12-01_clean.wav"),
+                            background: None,
+                            took: 1.4,
+                            seconds: 48.0,
+                        },
+                    ),
+                    job(
+                        1,
+                        "Meeting recording.mp4",
+                        JobState::Isolating {
+                            done: 0.62,
+                            seconds: 1834.0,
+                        },
+                    ),
+                    job(2, "Podcast episode 12.m4a", JobState::Queued),
+                    job(3, "Interview.webm", JobState::Queued),
+                ];
             }
             _ => {}
         }
@@ -498,6 +552,19 @@ impl Gui {
                     self.listen_volume = value.parse().map_or(1.0, |v: f32| v.clamp(0.0, 1.0))
                 }
                 "language" => self.portuguese = value == "pt",
+                "files_processor" if !value.is_empty() => self.files.processor = value.to_string(),
+                "files_background" => self.files.background = value == "1",
+                "files_model" => {
+                    if let Some(kind) = EngineKind::parse(value) {
+                        self.files.engine = kind;
+                    }
+                }
+                "files_folder" => {
+                    self.files.folder = (!value.is_empty()).then(|| PathBuf::from(value))
+                }
+                "files_last_dir" => {
+                    self.files.last_dir = (!value.is_empty()).then(|| PathBuf::from(value))
+                }
                 _ => {
                     self.options.read(key, value);
                 }
@@ -525,6 +592,18 @@ impl Gui {
             self.last_input
         );
         text.push_str(&self.options.lines());
+        let path_text = |p: &Option<PathBuf>| {
+            p.as_ref()
+                .map_or(String::new(), |p| p.display().to_string())
+        };
+        text.push_str(&format!(
+            "files_model={}\nfiles_processor={}\nfiles_background={}\nfiles_folder={}\nfiles_last_dir={}\n",
+            self.files.engine.name(),
+            self.files.processor,
+            u8::from(self.files.background),
+            path_text(&self.files.folder),
+            path_text(&self.files.last_dir),
+        ));
         text
     }
 
@@ -690,6 +769,10 @@ impl Gui {
     /// Ends the session and waits for it: when this returns the devices are
     /// closed and the default microphone is the real one again.
     fn end_session(&mut self) {
+        // files being isolated stop too: the program is closing. A file being
+        // written is finished first, so that no staged copy is left behind
+        self.files.cancel_all();
+        self.files.settle(Duration::from_secs(20));
         self.session = None;
         self.status = None;
         self.switch_to = None;
@@ -1305,8 +1388,14 @@ impl Gui {
             (false, true) => 16.0,
             (false, false) => 9.0,
         };
+        let files = !check.files.is_empty();
+        let files_done = files && elapsed > 2.0 && !self.files.busy() && !self.files.waiting();
         let request_now = !check.requested
-            && (elapsed > wait || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_))));
+            && if files {
+                files_done || elapsed > 600.0
+            } else {
+                elapsed > wait || (elapsed > 1.0 && matches!(self.phase, Phase::Failed(_)))
+            };
         let press_now = check.press_switch
             && !check.pressed
             && self.engine == EngineKind::VoiceIsolator
@@ -1321,7 +1410,25 @@ impl Gui {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
         }
         let png = check.png.clone();
-        if start_now && !posed {
+        let to_isolate = std::mem::take(&mut check.files);
+        if start_now && !to_isolate.is_empty() {
+            self.page = Page::Files;
+            // the model and the processor to check, as the page would choose
+            // them (`…_FILES_MODEL`: voice-isolator, dtln, deepfilternet;
+            // `…_FILES_PROCESSOR`: cpu, rocm:N)
+            if let Some(kind) = std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_FILES_MODEL")
+                .ok()
+                .and_then(|v| EngineKind::parse(&v))
+            {
+                self.files.engine = kind;
+            }
+            if let Ok(spec) = std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_FILES_PROCESSOR") {
+                self.files.processor = spec;
+            }
+            self.files.add(to_isolate.clone());
+        }
+        check.files = to_isolate;
+        if start_now && !posed && !files {
             self.start();
         }
         if press_now {
@@ -1348,6 +1455,14 @@ impl Gui {
                     Phase::Retrying { error, .. } => format!("fell: {error}"),
                 }
             );
+            // and what became of each file, when it isolated files
+            for job in &self.files.jobs {
+                eprintln!(
+                    "self-check: file {} -> {:?}",
+                    job.source.display(),
+                    job.state
+                );
+            }
             // ends the session and waits: the microphone is back before the window goes
             self.session = None;
             self.self_check = None;
@@ -1369,6 +1484,7 @@ impl Gui {
         }
         let now = Instant::now();
         self.keep_running(now);
+        self.drive_files();
         let too_slow = self
             .status
             .is_some_and(|s| overloaded(self.overloaded_since, now, s.verdict));
@@ -1424,6 +1540,8 @@ impl Gui {
     }
 
     fn draw(&mut self, ctx: &egui::Context) {
+        // dropped files are there for one frame: taken before anything else
+        self.take_drops(ctx);
         self.tick();
         // the meters fall back between reports
         self.input_level *= 0.92;
@@ -1435,8 +1553,13 @@ impl Gui {
                 .auto_shrink(false)
                 .show(ui, |ui| self.panel(ui));
         });
+        self.drop_overlay(ctx);
         if self.session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.files.busy() || self.files.waiting() {
+            // progress comes with a wake; this keeps the clock of a long
+            // window and the answer of a dialog moving
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.want_running {
             // waiting: a countdown and nothing else to draw
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1662,13 +1785,34 @@ impl Gui {
                 "Isolates your voice from the noise around it, in real time.",
             ));
             ui.horizontal(|ui| {
-                let (main, options) = (self.tr("Principal", "Main"), self.tr("Opções", "Options"));
+                let (main, files, options) = (
+                    self.tr("Principal", "Main"),
+                    self.tr("Arquivos", "Files"),
+                    self.tr("Opções", "Options"),
+                );
                 ui.selectable_value(&mut self.page, Page::Main, main);
+                // the number of files still to do, the font has no bullet
+                let left = self
+                    .files
+                    .jobs
+                    .iter()
+                    .filter(|j| !j.state.finished())
+                    .count();
+                let files = if left > 0 {
+                    format!("{files} ({left})")
+                } else {
+                    files.to_string()
+                };
+                ui.selectable_value(&mut self.page, Page::Files, files);
                 ui.selectable_value(&mut self.page, Page::Options, options);
             });
             ui.separator();
             if self.page == Page::Options {
                 self.options_ui(ui);
+                return;
+            }
+            if self.page == Page::Files {
+                self.files_ui(ui);
                 return;
             }
             if let Some(e) = &self.devices_error {
@@ -1752,6 +1896,10 @@ struct SelfCheck {
     /// (`VOICE_ISOLATOR_GUI_SELFCHECK_SWITCH`), and take the picture later.
     press_switch: bool,
     pressed: bool,
+    /// Files to isolate on the Files page instead of starting a session
+    /// (`VOICE_ISOLATOR_GUI_SELFCHECK_FILES`, separated by `|`); the
+    /// picture is taken when they are all finished, or after 10 minutes.
+    files: Vec<PathBuf>,
     begun: std::time::Instant,
     started: bool,
     requested: bool,
@@ -1769,6 +1917,14 @@ impl SelfCheck {
                 .filter(|p| !p.is_empty()),
             press_switch: std::env::var_os("VOICE_ISOLATOR_GUI_SELFCHECK_SWITCH").is_some(),
             pressed: false,
+            files: std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_FILES")
+                .map(|v| {
+                    v.split('|')
+                        .filter(|p| !p.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default(),
             begun: std::time::Instant::now(),
             started: false,
             requested: false,
@@ -1876,8 +2032,12 @@ struct App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         let mut gui = lock(&self.core);
+        // the file dialogs are owned by the window: modal to it, in front
+        if gui.dialog_parent.is_none() {
+            gui.dialog_parent = Some(rfd::FileDialog::new().set_parent(frame));
+        }
         gui.draw(ctx);
         self.frames += 1;
         // the window's place and size, saved a moment after they settle
@@ -2488,8 +2648,122 @@ mod tests {
     }
 
     #[test]
+    fn the_files_page_draws_every_state_in_both_languages() {
+        use files::{Job, JobState};
+        let mut g = gui();
+        g.page = Page::Files;
+        let job = |id, state| Job {
+            id,
+            source: PathBuf::from(format!("C:/Gravações/reunião {id}.mp4")),
+            state,
+        };
+        for portuguese in [true, false] {
+            g.portuguese = portuguese;
+            // empty, then a queue with a file in each state
+            g.files.jobs.clear();
+            assert!(frame(&mut g) > 0);
+            g.files.jobs = vec![
+                job(0, JobState::Queued),
+                job(1, JobState::Reading(0.4)),
+                job(
+                    2,
+                    JobState::Isolating {
+                        done: 0.37,
+                        seconds: 754.0,
+                    },
+                ),
+                job(3, JobState::Writing),
+                job(
+                    4,
+                    JobState::Done {
+                        voice: PathBuf::from("C:/Gravações/reunião 4_clean.wav"),
+                        background: Some(PathBuf::from(
+                            "C:/Gravações/reunião 4_clean_background.wav",
+                        )),
+                        took: 12.5,
+                        seconds: 61.0,
+                    },
+                ),
+                job(
+                    5,
+                    JobState::Failed("no audio track that can be decoded".into()),
+                ),
+                job(6, JobState::Cancelled),
+            ];
+            g.files.refused = vec!["notas.txt".into()];
+            g.files.folder = Some(PathBuf::from("D:/Limpos"));
+            g.files.model = files_page::ModelState::Loading(EngineKind::Dtln, "rocm:0".into());
+            assert!(frame(&mut g) > 0);
+            // each model's line under the chooser
+            for kind in EngineKind::ALL {
+                g.files.engine = kind;
+                assert!(frame(&mut g) > 0);
+            }
+            g.files.hovering = true;
+            assert!(frame(&mut g) > 0);
+            g.files.hovering = false;
+        }
+    }
+
+    #[test]
+    fn the_files_page_keeps_its_choices_and_its_queue_rules() {
+        use files::{Job, JobState};
+        let mut a = gui();
+        a.files.processor = "cpu".into();
+        a.files.engine = EngineKind::DeepFilterNet;
+        a.files.background = true;
+        a.files.folder = Some(PathBuf::from("D:/Limpos"));
+        a.files.last_dir = Some(PathBuf::from("C:/Gravações"));
+        let mut b = gui();
+        b.read_settings(&a.settings_text());
+        assert_eq!(b.files.processor, "cpu");
+        assert_eq!(b.files.engine, EngineKind::DeepFilterNet);
+        assert!(b.files.background);
+        assert_eq!(b.files.folder, Some(PathBuf::from("D:/Limpos")));
+        assert_eq!(b.files.last_dir, Some(PathBuf::from("C:/Gravações")));
+        // a file of 1.2.0 has none of them: the defaults, a GPU when there is one
+        let mut c = gui();
+        c.read_settings(
+            "engine=dtln
+",
+        );
+        assert_eq!(
+            (c.files.processor.as_str(), c.files.background),
+            ("rocm:0", false)
+        );
+        assert_eq!(c.files.folder, None);
+        // the live session's model is its own: files keep the Voice Isolator
+        assert_eq!(c.files.engine, EngineKind::VoiceIsolator);
+        c.read_settings(
+            "files_model=rnnoise
+",
+        );
+        assert_eq!(c.files.engine, EngineKind::VoiceIsolator);
+
+        // a file waiting is not queued twice; a finished one may be again
+        let mut q = gui();
+        let src = PathBuf::from("C:/a/b.ogg");
+        assert_eq!(q.files.queue(vec![src.clone()], vec![]), 1);
+        assert_eq!(q.files.queue(vec![src.clone()], vec![]), 0);
+        q.files.jobs[0].state = JobState::Cancelled;
+        assert_eq!(q.files.queue(vec![src.clone()], vec!["x.txt".into()]), 1);
+        assert_eq!(q.files.refused, vec!["x.txt".to_string()]);
+        // Cancel takes the waiting ones off; Clear takes the finished away
+        q.files.jobs.push(Job {
+            id: 99,
+            source: PathBuf::from("C:/a/c.mp4"),
+            state: JobState::Queued,
+        });
+        q.files.cancel_all();
+        assert!(q.files.jobs.iter().all(|j| j.state.finished()));
+        assert!(!q.files.busy());
+        q.files.clear_finished();
+        assert!(q.files.jobs.is_empty());
+    }
+
+    #[test]
     fn the_poses_for_the_pictures_draw_without_a_session() {
-        for pose in ["running", "stopped", "waiting", "options"] {
+        for pose in ["running", "stopped", "waiting", "options", "files"] {
             let mut g = Gui::for_a_picture(pose.to_string());
             for portuguese in [true, false] {
                 g.portuguese = portuguese;
@@ -2500,6 +2774,7 @@ mod tests {
                 "running" => assert!(matches!(g.phase, Phase::Running(_)) && g.busy()),
                 "waiting" => assert!(matches!(g.phase, Phase::Waiting(_)) && g.busy()),
                 "options" => assert!(g.page == Page::Options && !g.busy()),
+                "files" => assert!(g.page == Page::Files && g.files.busy()),
                 _ => assert!(matches!(g.phase, Phase::Idle) && !g.busy()),
             }
             // the names are made up: nothing of the machine is in a picture

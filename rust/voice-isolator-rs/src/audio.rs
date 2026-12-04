@@ -1,17 +1,20 @@
-//! Audio I/O (`audio.py`): mono float32 loading, WAV writing through a
-//! staged file, and `fit_length`.
+//! Audio I/O (`audio.py`): mono float32 loading (of audio files, and of the
+//! audio track of video files), WAV writing through a staged file, and
+//! `fit_length`.
 
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
-use symphonia::core::formats::FormatOptions;
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::codecs::{CodecRegistry, CodecType, Decoder, DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
+use symphonia::core::probe::{Hint, Probe};
 
 pub const SR: usize = 48000;
 
@@ -21,21 +24,35 @@ pub enum Subtype {
     Float,
 }
 
-/// Reads a file as (mono float32 samples, rate): WAV through hound, FLAC,
-/// MP3 and Ogg Vorbis through symphonia. Channels are averaged; integer PCM
-/// is scaled by its range, as soundfile does.
+/// Reads a file as (mono float32 samples, rate): WAV through hound; FLAC,
+/// MP3, Ogg Vorbis and Opus, AAC and ALAC (in MP4, M4A, MOV or raw ADTS),
+/// Matroska and WebM, AIFF, CAF and ADPCM through symphonia, with the Opus
+/// decoder of `opus_dec.rs`. The audio track of a video file is found
+/// whatever its place. Channels are averaged; integer PCM is scaled by its
+/// range, as soundfile does.
 pub fn load_audio(path: &str) -> Result<(Vec<f32>, usize)> {
+    let read = load_audio_observed(path, &mut |_| true)?;
+    Ok(read.expect("an observer that never stops"))
+}
+
+/// `load_audio`, telling `observe` how far into the file it is (0 to 1, by
+/// bytes read) as it decodes, and stopping when it returns false: then
+/// `None`. The samples are `load_audio`'s.
+pub fn load_audio_observed(
+    path: &str,
+    observe: &mut dyn FnMut(f64) -> bool,
+) -> Result<Option<(Vec<f32>, usize)>> {
     if path.to_ascii_lowercase().ends_with(".wav") {
         // hound first; whatever it cannot open or read through (extensible
-        // formats, a file cut short) goes to symphonia
+        // formats, ADPCM, a file cut short) goes to symphonia
         if let Ok(v) = hound::WavReader::open(path)
             .map_err(anyhow::Error::from)
             .and_then(load_wav)
         {
-            return Ok(v);
+            return Ok(observe(1.0).then_some(v));
         }
     }
-    load_symphonia(path)
+    load_symphonia(path, observe)
 }
 
 fn load_wav(reader: hound::WavReader<BufReader<File>>) -> Result<(Vec<f32>, usize)> {
@@ -58,50 +75,218 @@ fn load_wav(reader: hound::WavReader<BufReader<File>>) -> Result<(Vec<f32>, usiz
                 .collect::<Result<_, _>>()?
         }
     };
-    Ok((mix(&interleaved, channels), spec.sample_rate as usize))
+    let mut mono = Vec::with_capacity(interleaved.len() / channels);
+    mix_into(&interleaved, channels, &mut mono);
+    Ok((mono, spec.sample_rate as usize))
 }
 
-fn mix(interleaved: &[f32], channels: usize) -> Vec<f32> {
+/// Appends the frames of `interleaved` to `mono`, each the average of its
+/// channels (summed in f64).
+fn mix_into(interleaved: &[f32], channels: usize, mono: &mut Vec<f32>) {
     if channels == 1 {
-        return interleaved.to_vec();
+        mono.extend_from_slice(interleaved);
+        return;
     }
-    interleaved
-        .chunks_exact(channels)
-        .map(|frame| (frame.iter().map(|&v| v as f64).sum::<f64>() / channels as f64) as f32)
-        .collect()
+    mono.extend(
+        interleaved
+            .chunks_exact(channels)
+            .map(|frame| (frame.iter().map(|&v| v as f64).sum::<f64>() / channels as f64) as f32),
+    );
 }
 
-fn load_symphonia(path: &str) -> Result<(Vec<f32>, usize)> {
+/// A file that counts how far into it a reader has gone, for progress.
+struct Counted {
+    file: File,
+    at: Arc<AtomicU64>,
+    len: u64,
+}
+
+impl Read for Counted {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.at.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let at = self.file.seek(pos)?;
+        self.at.store(at, Ordering::Relaxed);
+        Ok(at)
+    }
+}
+
+impl MediaSource for Counted {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.len)
+    }
+}
+
+/// symphonia's decoders, and Opus.
+fn codecs() -> &'static CodecRegistry {
+    static REGISTRY: OnceLock<CodecRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = CodecRegistry::new();
+        symphonia::default::register_enabled_codecs(&mut registry);
+        registry.register_all::<crate::opus_dec::OpusDecoder>();
+        registry
+    })
+}
+
+fn is_pcm(codec: CodecType) -> bool {
+    use symphonia::core::codecs::*;
+    [
+        CODEC_TYPE_PCM_S16LE,
+        CODEC_TYPE_PCM_S16BE,
+        CODEC_TYPE_PCM_S24LE,
+        CODEC_TYPE_PCM_S24BE,
+        CODEC_TYPE_PCM_S32LE,
+        CODEC_TYPE_PCM_S32BE,
+        CODEC_TYPE_PCM_F32LE,
+        CODEC_TYPE_PCM_F32BE,
+        CODEC_TYPE_PCM_F64LE,
+        CODEC_TYPE_PCM_F64BE,
+        CODEC_TYPE_PCM_U8,
+        CODEC_TYPE_PCM_S8,
+        CODEC_TYPE_PCM_ALAW,
+        CODEC_TYPE_PCM_MULAW,
+    ]
+    .contains(&codec)
+}
+
+/// The track to decode and its decoder: the default track when it can be
+/// decoded, otherwise the first that can. In a video file the default track
+/// is often the video; video, subtitle and unknown tracks have no codec in
+/// symphonia and are passed over, and so are audio tracks of codecs it
+/// cannot decode (AC-3, DTS, AAC of more than two channels).
+fn pick_track(format: &dyn FormatReader, path: &str) -> Result<(u32, Box<dyn Decoder>)> {
+    let default_id = format.default_track().map(|t| t.id);
+    let mut tracks: Vec<_> = format.tracks().iter().collect();
+    // stable: the default track first, the others in file order
+    tracks.sort_by_key(|t| Some(t.id) != default_id);
+    let mut reasons = vec![];
+    // audio tracks of a codec symphonia does not know at all (AC-3, E-AC-3,
+    // DTS, TrueHD in Matroska): no codec, but a rate or channels
+    let mut unknown = 0;
+    for track in tracks {
+        if track.codec_params.codec == CODEC_TYPE_NULL {
+            let p = &track.codec_params;
+            if p.sample_rate.is_some() || p.channels.is_some() {
+                unknown += 1;
+            }
+            continue;
+        }
+        let mut params = track.codec_params.clone();
+        // a Matroska PCM track has no packet size, which the PCM decoder needs
+        // for its buffer (it would drop what does not fit): room for 4 s
+        if params.max_frames_per_packet.is_none() && is_pcm(params.codec) {
+            let rate = params.sample_rate.unwrap_or(48_000).max(8_000) as u64;
+            params.with_max_frames_per_packet(4 * rate);
+        }
+        match codecs().make(&params, &DecoderOptions::default()) {
+            Ok(decoder) => return Ok((track.id, decoder)),
+            Err(e) => {
+                let name = codecs().get_codec(params.codec).map_or_else(
+                    || format!("codec {}", params.codec),
+                    |d| d.short_name.to_string(),
+                );
+                reasons.push(format!("track {} ({name}): {e}", track.id));
+            }
+        }
+    }
+    if reasons.is_empty() && unknown > 0 {
+        bail!("{path}: its audio is in a codec this program cannot decode (AC-3, E-AC-3, DTS or another)");
+    }
+    if reasons.is_empty() {
+        bail!("{path}: the file has no audio track");
+    }
+    bail!(
+        "{path}: no audio track that can be decoded ({})",
+        reasons.join("; ")
+    )
+}
+
+/// The readers of containers: symphonia's, with raw AAC (ADTS) only for a
+/// file named so. Its marker, the two bytes FF F1, can come before the first
+/// frame of an MP3 file too (in junk or a damaged frame), and the probe gives
+/// a file to the first reader whose marker it meets: such an MP3 would then
+/// fail as AAC, where it was read as MP3 before ADTS was added.
+fn probe_for(path: &str) -> &'static Probe {
+    let aac = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("aac") || e.eq_ignore_ascii_case("adts"));
+    if aac {
+        return symphonia::default::get_probe();
+    }
+    static WITHOUT_ADTS: OnceLock<Probe> = OnceLock::new();
+    WITHOUT_ADTS.get_or_init(|| {
+        use symphonia::default::formats::{
+            AiffReader, CafReader, FlacReader, IsoMp4Reader, MkvReader, MpaReader, OggReader,
+            WavReader,
+        };
+        // the order of symphonia's own probe, without ADTS
+        let mut probe = Probe::default();
+        probe.register_all::<CafReader>();
+        probe.register_all::<FlacReader>();
+        probe.register_all::<IsoMp4Reader>();
+        probe.register_all::<MpaReader>();
+        probe.register_all::<AiffReader>();
+        probe.register_all::<WavReader>();
+        probe.register_all::<OggReader>();
+        probe.register_all::<MkvReader>();
+        probe.register_all::<symphonia_metadata::id3v2::Id3v2Reader>();
+        probe
+    })
+}
+
+fn load_symphonia(
+    path: &str,
+    observe: &mut dyn FnMut(f64) -> bool,
+) -> Result<Option<(Vec<f32>, usize)>> {
     let file = File::open(path).with_context(|| format!("opening {path}"))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let at = Arc::new(AtomicU64::new(0));
+    let source = Counted {
+        file,
+        at: at.clone(),
+        len,
+    };
+    let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let probed = symphonia::default::get_probe()
+    let probed = probe_for(path)
         .format(
             &hint,
             mss,
-            // trims the encoder delay and padding of MP3 and Ogg Vorbis
+            // trims the encoder delay and padding of MP3 and Ogg Vorbis (the
+            // MP4, Matroska, CAF and ADTS readers of symphonia 0.5 do not)
             &FormatOptions {
                 enable_gapless: true,
                 ..Default::default()
             },
             &MetadataOptions::default(),
         )
-        .with_context(|| format!("{path}: unsupported audio format"))?;
+        .with_context(|| format!("{path}: not an audio or video format this program reads"))?;
     let mut format = probed.format;
-    let track = format.default_track().context("no audio track")?;
-    let track_id = track.id;
-    let rate = track
-        .codec_params
-        .sample_rate
-        .context("unknown sample rate")? as usize;
-    let mut decoder =
-        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
-    let mut samples = vec![];
-    let mut channels = 1;
+    let (track_id, mut decoder) = pick_track(format.as_ref(), path)?;
+    // mixed to mono packet by packet: a long multichannel video never needs
+    // all its channels in memory at once
+    let mut mono = vec![];
+    // the rate the decoder puts out, not the container's: an HE-AAC file
+    // decodes at its core rate, and Opus always at 48 kHz
+    let mut rate = None;
     let mut skipped = 0usize;
+    // how far the reader has been: a reader of interleaved tracks (MP4)
+    // goes back and forth, and the progress shown must not
+    let mut furthest = 0u64;
     loop {
         let packet = match format.next_packet() {
             Ok(p) => p,
@@ -112,8 +297,22 @@ fn load_symphonia(path: &str) -> Result<(Vec<f32>, usize)> {
             }
             // a chained stream starts over with its own format: keep the first
             Err(symphonia::core::errors::Error::ResetRequired) => break,
-            Err(e) => return Err(e.into()),
+            // a file cut short (a recording stopped by a crash, a partial
+            // download): what was read up to the cut is kept. Matroska says
+            // so with a decode error, not an end of file
+            Err(
+                symphonia::core::errors::Error::DecodeError(_)
+                | symphonia::core::errors::Error::IoError(_),
+            ) if !mono.is_empty() => break,
+            Err(e) => {
+                return Err(anyhow::Error::from(e)
+                    .context(format!("{path}: the file is damaged or cut short")))
+            }
         };
+        furthest = furthest.max(at.load(Ordering::Relaxed));
+        if len > 0 && !observe((furthest as f64 / len as f64).min(1.0)) {
+            return Ok(None);
+        }
         if packet.track_id() != track_id {
             continue;
         }
@@ -126,15 +325,43 @@ fn load_symphonia(path: &str) -> Result<(Vec<f32>, usize)> {
             }
             Err(e) => return Err(e.into()),
         };
-        channels = decoded.spec().channels.count().max(1);
-        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
-        buf.copy_interleaved_ref(decoded);
-        samples.extend_from_slice(buf.samples());
+        if decoded.frames() == 0 {
+            continue;
+        }
+        let spec = *decoded.spec();
+        match rate {
+            None => rate = Some(spec.rate as usize),
+            Some(r) if r != spec.rate as usize => {
+                bail!(
+                    "{path}: the sample rate changes inside the stream ({r} -> {})",
+                    spec.rate
+                )
+            }
+            _ => {}
+        }
+        let mut interleaved = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        interleaved.copy_interleaved_ref(decoded);
+        mix_into(
+            interleaved.samples(),
+            spec.channels.count().max(1),
+            &mut mono,
+        );
     }
-    if samples.is_empty() && skipped > 0 {
+    if mono.is_empty() && skipped > 0 {
         bail!("{path}: no packet of the file could be decoded");
     }
-    Ok((mix(&samples, channels), rate))
+    if !observe(1.0) {
+        return Ok(None);
+    }
+    let rate = match rate {
+        Some(r) => r,
+        // nothing decoded: what the container says
+        None => decoder
+            .codec_params()
+            .sample_rate
+            .context("unknown sample rate")? as usize,
+    };
+    Ok(Some((mono, rate)))
 }
 
 /// Trims to `n` samples or pads with trailing zeros.
@@ -164,13 +391,16 @@ pub fn staging_path(destination: &str, prefix: &str) -> Result<String> {
             (seed ^ (attempt.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ std::process::id() as u64)
                 & 0xffff_ffff;
         let path = folder.join(format!("{prefix}{token:08x}{ext}"));
-        if std::fs::OpenOptions::new()
+        match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&path)
-            .is_ok()
         {
-            return Ok(path.to_string_lossy().into_owned());
+            Ok(_) => return Ok(path.to_string_lossy().into_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            // a folder that is read-only or gone: its own error, not a
+            // search for a free name
+            Err(e) => return Err(e).with_context(|| format!("writing in {}", folder.display())),
         }
     }
     bail!("No free staging name beside {destination}")

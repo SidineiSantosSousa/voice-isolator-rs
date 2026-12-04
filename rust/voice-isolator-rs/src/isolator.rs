@@ -428,6 +428,41 @@ impl VoiceIsolator {
         Ok(self.finish(&y[0], a.len(), audio.len(), sample_rate, output_sample_rate))
     }
 
+    /// `isolate` for one clip in the offline mode, telling `observe` how much
+    /// is done (0 to 1) as the model goes through the clip, window by
+    /// window, and stopping when it returns false: then `None`. Each pass of
+    /// `offline_passes` is its share of the whole. The output is `isolate`'s.
+    pub fn isolate_observed(
+        &self,
+        audio: &[f32],
+        sample_rate: usize,
+        output_sample_rate: Option<usize>,
+        observe: &mut dyn FnMut(f64) -> bool,
+    ) -> Result<Option<Vec<f32>>> {
+        if self.mode != Mode::Offline {
+            bail!("isolate_observed is for the offline mode.");
+        }
+        let a = self.prepare(audio, sample_rate)?;
+        let passes = self.offline_passes.max(1);
+        let mut y: Option<Vec<Vec<f32>>> = None;
+        for pass in 0..passes {
+            let input = y.as_deref().unwrap_or(std::slice::from_ref(&a));
+            let mut share = |done: f64| observe((pass as f64 + done) / passes as f64);
+            match self.model.enhance_observed(input, None, None, &mut share)? {
+                Some(out) => y = Some(out),
+                None => return Ok(None),
+            }
+        }
+        let y = y.expect("at least one pass");
+        Ok(Some(self.finish(
+            &y[0],
+            a.len(),
+            audio.len(),
+            sample_rate,
+            output_sample_rate,
+        )))
+    }
+
     /// Isolates several clips, one pass per group of equal lengths offline;
     /// streaming, up to 16 clips of similar length in lockstep.
     pub fn isolate_many(

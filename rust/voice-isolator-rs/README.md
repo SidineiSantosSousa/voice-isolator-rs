@@ -112,6 +112,47 @@ When the microphone, the cable, the output or the GPU that was chosen is not the
 is off, a driver not up yet at sign-in), the program waits for it, says what it is waiting for and looks
 again every three seconds. It does not take another microphone, or the CPU, in its place.
 
+### Files page
+
+Drop recordings or videos anywhere on the window (it switches to this page), or press **Choose files…**,
+and the program isolates the voice of each with the model chosen on the page: the Voice Isolator's offline
+model (the default, the one made for recordings), or a light noise suppressor. A live session goes on
+meanwhile.
+
+<p align="center">
+  <img src="docs/gui/files-en.png" alt="The Files page: a place to drop files, the processor, where to save, and a queue with one file done, one at 62 %, two waiting" width="49%">
+</p>
+
+<details>
+<summary>Em português</summary>
+<p align="center">
+  <img src="docs/gui/files-pt.png" alt="A página Arquivos" width="49%">
+</p>
+</details>
+
+| In the window | What it does |
+| --- | --- |
+| **Drag audio or video files here** / **Choose files…** | Adds files to the queue: dropped on any page, or picked in the system's dialog. A dropped folder gives the audio and video files directly in it, not those of its subfolders, and not the results of an earlier run. |
+| **Model** | **Voice Isolator** (the default): the best result, and the only one that separates a voice from music; a minute of audio takes a few seconds on an RX 7900 XT, about two minutes on the CPU. **DTLN** and **DeepFilterNet3**: light noise suppressors, run over the file as a stream, an hour of audio in a few minutes on the CPU; they take noise away but leave music and other voices. DTLN works at 16 kHz, so its voice has nothing above 8 kHz; DeepFilterNet3 keeps 48 kHz. The live session's model is a choice of its own. |
+| **Processor** | Where the model runs: the CPU or a GPU. |
+| **Save to** | Beside each file (the default), or in a folder chosen once. |
+| **Also save the background** | Writes what was removed too. The voice plus the background is the input, sample for sample. |
+| The queue | Each file: waiting, reading (with how far), isolating (with how far, and the length of the audio), done (with **Play** and **Show in folder**), the error it ended with, or cancelled. **Cancel** stops the file being worked on (at the end of the window of the model it is in, at most a few seconds) and takes the waiting ones off; **Clear finished** empties the list of the rest. |
+
+The results are 32-bit float WAV files at the input's own sample rate, mono: `<file>_clean.wav`, and
+`<file>_clean_background.wav` when asked for. **Nothing is overwritten**: a name in use, by a file of an
+earlier run or by one that appeared meanwhile, gets a number, ` (2)`, ` (3)`, the same for both files. A
+video gives a WAV of its voice; putting it back into the video takes a video editor.
+
+What it reads: WAV, FLAC, MP3, MP2, Ogg Vorbis and Opus (WhatsApp voice notes, `.opus`), AAC and ALAC in
+MP4/M4A/MOV and raw `.aac`, Matroska and WebM (Opus, Vorbis, AAC, FLAC, PCM), AIFF, CAF and ADPCM WAV. The
+audio track of a video is found wherever it is; the channels are averaged. What it does not read, and says
+so in the list: WMA, AC-3, E-AC-3 and DTS (the 5.1 sound of most films), AAC of more than two channels, and
+a QuickTime `.mov` old enough to have no `ftyp` box. A file cut short (a recording stopped by a crash, a
+partial download) gives the audio it holds, up to the cut, when it is Matroska, WebM, MP4 or MP3. HE-AAC is decoded without its high band, so the voice
+comes out band-limited to about 11 kHz. A WAV file holds at most about 6 hours of float audio at 48 kHz;
+longer files are refused.
+
 ### Options page
 
 Each option is one line of `gui-settings.txt`, saved as it is changed.
@@ -175,9 +216,11 @@ VOICE_ISOLATOR_GUI_SELFCHECK=running.png VOICE_ISOLATOR_GUI_SELFCHECK_DEMO=runni
 VOICE_ISOLATOR_GUI_ICONS=icons.png voice-isolate-gui     # the tray icon in its six states
 ```
 
-`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO` takes `running`, `stopped`, `waiting` or `options`, and
+`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO` takes `running`, `stopped`, `waiting`, `options` or `files`, and
 `VOICE_ISOLATOR_GUI_SELFCHECK_LANG` takes `pt` or `en`. Without `_DEMO` the same switch is the window's
-end-to-end check: it runs a real session and pictures it.
+end-to-end check: it runs a real session and pictures it. With `VOICE_ISOLATOR_GUI_SELFCHECK_FILES` (paths
+separated by `|`) it isolates those files on the Files page instead, pictures the queue when they are done,
+and prints what became of each.
 
 ## ROCm / HIP
 
@@ -195,6 +238,9 @@ VOICE_ISOLATOR_TIMING=1 ...   # print where the start-up time goes
 ```
 
 ## Use
+
+The command line reads every format the Files page reads (`voice-isolate meeting.mp4 meeting_clean.wav`);
+given a folder, it takes the extensions the Python package takes (`.wav`, `.flac`, `.mp3`, `.ogg`, `.opus`).
 
 ```sh
 voice-isolate sample_14.wav sample_14_clean.wav                 # voice + sample_14_clean_background.wav
