@@ -16,6 +16,9 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::{Hint, Probe};
 
+#[path = "audio_fixes.rs"]
+mod fixes;
+
 pub const SR: usize = 48000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,26 +97,61 @@ fn mix_into(interleaved: &[f32], channels: usize, mono: &mut Vec<f32>) {
     );
 }
 
-/// A file that counts how far into it a reader has gone, for progress.
+/// A file as symphonia reads it, counting how far into it the reader has
+/// gone, for progress. It may be shown rebuilt: `head` first, then the
+/// file's bytes from `body_at` (a CAF file's chunks, `audio_fixes::Caf`),
+/// with four bytes read as others (`patch`, an AIFF-C compression type).
 struct Counted {
     file: File,
     at: Arc<AtomicU64>,
+    /// The length shown, `head` included.
     len: u64,
+    head: Vec<u8>,
+    body_at: u64,
+    patch: Option<(u64, [u8; 4])>,
+    pos: u64,
 }
 
 impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.file.read(buf)?;
-        self.at.fetch_add(n as u64, Ordering::Relaxed);
+        let left = self.len.saturating_sub(self.pos);
+        let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
+        let head = self.head.len() as u64;
+        let n = if self.pos < head {
+            let from = self.pos as usize;
+            let n = want.min(self.head.len() - from);
+            buf[..n].copy_from_slice(&self.head[from..from + n]);
+            n
+        } else {
+            self.file
+                .seek(SeekFrom::Start(self.body_at + self.pos - head))?;
+            self.file.read(&mut buf[..want])?
+        };
+        if let Some((at, bytes)) = self.patch {
+            for (i, b) in bytes.iter().enumerate() {
+                let at = at + i as u64;
+                if at >= self.pos && at < self.pos + n as u64 {
+                    buf[(at - self.pos) as usize] = *b;
+                }
+            }
+        }
+        self.pos += n as u64;
+        self.at.store(self.pos, Ordering::Relaxed);
         Ok(n)
     }
 }
 
 impl Seek for Counted {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let at = self.file.seek(pos)?;
-        self.at.store(at, Ordering::Relaxed);
-        Ok(at)
+        let to = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        }
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before 0"))?;
+        self.pos = to;
+        self.at.store(to, Ordering::Relaxed);
+        Ok(to)
     }
 }
 
@@ -249,13 +287,28 @@ fn load_symphonia(
     path: &str,
     observe: &mut dyn FnMut(f64) -> bool,
 ) -> Result<Option<(Vec<f32>, usize)>> {
-    let file = File::open(path).with_context(|| format!("opening {path}"))?;
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut file = File::open(path).with_context(|| format!("opening {path}"))?;
+    let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let at = Arc::new(AtomicU64::new(0));
+    let caf = fixes::read_caf(&mut file);
+    let patch = fixes::aifc_float_patch(&mut file);
+    let (head, body_at) = match &caf {
+        Some(c) => {
+            len = c.head.len() as u64 + c.data_len;
+            (c.head.clone(), c.data_at)
+        }
+        None => (vec![], 0),
+    };
     let source = Counted {
-        file,
+        file: file
+            .try_clone()
+            .with_context(|| format!("opening {path}"))?,
         at: at.clone(),
         len,
+        head,
+        body_at,
+        patch,
+        pos: 0,
     };
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
@@ -277,6 +330,15 @@ fn load_symphonia(
         .with_context(|| format!("{path}: not an audio or video format this program reads"))?;
     let mut format = probed.format;
     let (track_id, mut decoder) = pick_track(format.as_ref(), path)?;
+    // an Opus stream's pre-skip, from its header
+    let opus_pre_skip = format
+        .tracks()
+        .iter()
+        .find(|t| t.id == track_id)
+        .filter(|t| t.codec_params.codec == symphonia::core::codecs::CODEC_TYPE_OPUS)
+        .and_then(|t| t.codec_params.extra_data.as_deref())
+        .filter(|head| head.len() >= 12 && head.starts_with(b"OpusHead"))
+        .map(|head| u16::from_le_bytes([head[10], head[11]]) as u64);
     // mixed to mono packet by packet: a long multichannel video never needs
     // all its channels in memory at once
     let mut mono = vec![];
@@ -361,6 +423,23 @@ fn load_symphonia(
             .sample_rate
             .context("unknown sample rate")? as usize,
     };
+    // the encoder's priming and padding, where the container says how much
+    // and symphonia does not take it off; frames are counted at the
+    // container's rate, so only where the decoder puts out that rate
+    if let Some((priming, valid)) = caf
+        .as_ref()
+        .and_then(|c| c.trim.filter(|_| c.rate == rate as f64))
+    {
+        let from = (priming as usize).min(mono.len());
+        let to = from.saturating_add(valid as usize).min(mono.len());
+        mono.truncate(to);
+        mono.drain(..from);
+    }
+    if let Some(pre_skip) = opus_pre_skip {
+        if let Some(n) = fixes::ogg_opus_length(&mut file, track_id, pre_skip) {
+            mono.truncate(n as usize);
+        }
+    }
     Ok(Some((mono, rate)))
 }
 

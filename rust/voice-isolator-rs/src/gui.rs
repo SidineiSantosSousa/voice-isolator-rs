@@ -16,6 +16,8 @@ mod dialog;
 mod files;
 #[path = "gui/files_page.rs"]
 mod files_page;
+#[path = "gui/fonts.rs"]
+mod fonts;
 #[path = "gui/icon.rs"]
 mod icon;
 #[path = "gui/log.rs"]
@@ -112,6 +114,9 @@ enum Phase {
 
 struct Gui {
     portuguese: bool,
+    /// The language of the settings file while a self-check shows another
+    /// (`VOICE_ISOLATOR_GUI_SELFCHECK_LANG`): the one saved.
+    saved_portuguese: Option<bool>,
     devices: AudioDevices,
     devices_error: Option<String>,
     /// (device spec, label) of each processor.
@@ -195,6 +200,8 @@ struct Gui {
     /// A file dialog owned by the window, for the Files page to clone; set
     /// at the first frame, from eframe's `Frame`.
     dialog_parent: Option<rfd::FileDialog>,
+    /// Windows fonts added for names in Japanese, Chinese or Korean.
+    fonts: fonts::Fallbacks,
 }
 
 fn system_is_portuguese() -> bool {
@@ -274,6 +281,7 @@ impl Gui {
         Gui {
             files: files_page::FileQueue::new(files_processor),
             dialog_parent: None,
+            fonts: fonts::Fallbacks::default(),
             available: processors.iter().map(|p| p.0.clone()).collect(),
             want_running: false,
             next_attempt: None,
@@ -291,6 +299,7 @@ impl Gui {
             logged: String::new(),
             demo: None,
             portuguese: system_is_portuguese(),
+            saved_portuguese: None,
             output: devices.default_output.clone().unwrap_or_default(),
             devices,
             devices_error,
@@ -380,7 +389,8 @@ impl Gui {
                 use files::{Job, JobState};
                 gui.page = Page::Files;
                 gui.files.model = files_page::ModelState::Loaded(
-                    "Voice Isolator, rocm:0 (AMD Radeon RX 7900 XT)".into(),
+                    EngineKind::VoiceIsolator,
+                    files::Place::Gpu("rocm:0 (AMD Radeon RX 7900 XT)".into()),
                 );
                 let folder = PathBuf::from("C:/Users/Me/Videos");
                 let job = |id, name: &str, state| Job {
@@ -476,6 +486,13 @@ impl Gui {
         let mut gui = Gui::with(devices, error, processors());
         gui.load_settings();
         gui.self_check = SelfCheck::from_env();
+        // the self-check may ask for a language, as the pictures do
+        if gui.self_check.is_some() {
+            if let Ok(lang) = std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_LANG") {
+                gui.saved_portuguese = Some(gui.portuguese);
+                gui.portuguese = lang == "pt";
+            }
+        }
         // the self-check pictures the page of options when asked to
         if gui.self_check.is_some()
             && std::env::var("VOICE_ISOLATOR_GUI_SELFCHECK_PAGE").is_ok_and(|p| p == "options")
@@ -585,7 +602,11 @@ impl Gui {
             self.lookahead,
             self.gpu_use.name(),
             self.engine.name(),
-            if self.portuguese { "pt" } else { "en" },
+            if self.saved_portuguese.unwrap_or(self.portuguese) {
+                "pt"
+            } else {
+                "en"
+            },
             u8::from(self.listen),
             self.listen_device,
             self.listen_volume,
@@ -1543,6 +1564,7 @@ impl Gui {
         // dropped files are there for one frame: taken before anything else
         self.take_drops(ctx);
         self.tick();
+        self.cover_names(ctx);
         // the meters fall back between reports
         self.input_level *= 0.92;
         self.removed_level *= 0.92;
@@ -2890,6 +2912,17 @@ mod tests {
         assert!(b.listen && b.listen_device == "Fone (sem fio)" && b.listen_volume == 0.35);
         assert_eq!(b.options, a.options);
         assert_eq!(b.settings_text(), a.settings_text());
+    }
+
+    #[test]
+    fn the_language_a_self_check_shows_is_not_saved() {
+        let mut g = gui();
+        g.read_settings("language=en\n");
+        // as VOICE_ISOLATOR_GUI_SELFCHECK_LANG=pt sets it
+        g.saved_portuguese = Some(g.portuguese);
+        g.portuguese = true;
+
+        assert!(g.settings_text().contains("language=en\n"));
     }
 
     #[test]

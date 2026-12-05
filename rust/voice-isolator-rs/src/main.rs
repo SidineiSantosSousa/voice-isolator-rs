@@ -28,6 +28,7 @@ const EXTS: &[&str] = &[".wav", ".flac", ".mp3", ".ogg", ".opus"];
 #[derive(Parser, Debug)]
 #[command(
     name = "voice-isolate",
+    version,
     about = "Inworld Voice Isolator: 48 kHz full-band voice isolation (Rust port, CPU or ROCm)."
 )]
 struct Args {
@@ -123,8 +124,9 @@ struct Args {
     /// Live mode: the model. voice-isolator is this program's own (48 kHz,
     /// the best isolation, needs a fast GPU); dtln (16 kHz) and
     /// deepfilternet (48 kHz) are light noise suppressors of other projects,
-    /// downloaded on first use, for any processor, an integrated GPU
-    /// included. deepfilternet uses a GPU only when --device names one:
+    /// for any processor, an integrated GPU included: the installer puts
+    /// their files beside the program, otherwise they are downloaded on
+    /// first use. deepfilternet uses a GPU only when --device names one:
     /// it is cheaper on the CPU.
     #[arg(long, default_value = "voice-isolator", value_parser = ["voice-isolator", "dtln", "deepfilternet"])]
     live_engine: String,
@@ -630,7 +632,18 @@ fn run(args: Args) -> Result<u8> {
         })();
         match result {
             Ok(()) => ok += 1,
-            Err(e) => println!("FAIL {} {e:#}", job.src),
+            Err(e) => {
+                // the reading error names the file already
+                let message = format!("{e:#}");
+                let message = if let Some(m) = message.strip_prefix(&format!("{}: ", job.src)) {
+                    m.to_string()
+                } else if let Some(m) = message.strip_prefix(&format!("opening {}: ", job.src)) {
+                    format!("cannot be opened: {m}")
+                } else {
+                    message
+                };
+                println!("FAIL {} {message}", job.src)
+            }
         }
         if (i + 1) % 25 == 0 {
             println!(

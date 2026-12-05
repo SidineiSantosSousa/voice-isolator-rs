@@ -230,17 +230,15 @@ fn ogg_opus_decodes_at_48_khz_to_its_true_length() {
 }
 
 #[test]
-fn a_short_voice_note_of_one_page_keeps_its_start() {
-    // one page: symphonia's Ogg reader gets the start delay wrong there, so
-    // the pre-skip is taken from the header; at most one frame of padding
-    // may remain at the end
+fn a_short_voice_note_of_one_page_keeps_its_start_and_its_length() {
+    // one page: symphonia's Ogg reader gets the start delay wrong there and
+    // keeps the last packet's padding, so the pre-skip is taken from the
+    // header and the length from the last granule position
     let x = speech(48_000, 0.7);
     let path = scratch("note.ogg");
     ogg_opus(&path, &x, 48_000, 1, true);
     let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
-    assert_eq!(sr, 48_000);
-    let extra = y.len() as isize - x.len() as isize;
-    assert!((0..=960).contains(&extra), "{extra}");
+    assert_eq!((sr, y.len()), (48_000, x.len()));
     let (corr, lag) = best_correlation(&x, &y, 240);
     assert!(corr > 0.85 && lag.abs() <= 24, "{corr} at {lag}");
 }
@@ -492,4 +490,212 @@ fn a_folder_that_cannot_be_written_in_says_so() {
         text.contains("writing in") && !text.contains("No free"),
         "{text}"
     );
+}
+
+// CAF and AIFF-C as libsndfile and Apple write them.
+
+struct Bits {
+    bytes: Vec<u8>,
+    used: u32,
+}
+
+impl Bits {
+    fn put(&mut self, value: u32, n: u32) {
+        for i in (0..n).rev() {
+            if self.used.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            let bit = ((value >> i) & 1) as u8;
+            *self.bytes.last_mut().unwrap() |= bit << (7 - self.used % 8);
+            self.used += 1;
+        }
+    }
+}
+
+/// One ALAC packet of a mono 16-bit frame, stored uncompressed.
+fn alac_packet(frame: &[i16]) -> Vec<u8> {
+    let mut b = Bits {
+        bytes: vec![],
+        used: 0,
+    };
+    // a single channel element, instance 0, unused bits, not partial, no
+    // shift, uncompressed
+    b.put(0, 3);
+    b.put(0, 4);
+    b.put(0, 12);
+    b.put(0, 1);
+    b.put(0, 2);
+    b.put(1, 1);
+    for &s in frame {
+        b.put(s as u16 as u32, 16);
+    }
+    // the end element
+    b.put(7, 3);
+    b.bytes
+}
+
+fn caf_chunk(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = kind.to_vec();
+    out.extend_from_slice(&(body.len() as i64).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+fn ber(mut v: u64) -> Vec<u8> {
+    let mut out = vec![(v & 0x7f) as u8];
+    v >>= 7;
+    while v > 0 {
+        out.insert(0, 0x80 | (v & 0x7f) as u8);
+        v >>= 7;
+    }
+    out
+}
+
+#[test]
+fn alac_in_caf_as_libsndfile_writes_it_is_read_and_trimmed() {
+    // libsndfile pads the packet table past its entries and may leave a
+    // byte after the last chunk; symphonia's reader stopped at both. The
+    // packet table's priming and valid frames are taken off here.
+    let x = speech(48_000, 1.0);
+    let pcm: Vec<i16> = x.iter().map(|&v| (v * 32767.0).round() as i16).collect();
+    let (frame, priming) = (4096usize, 100usize);
+    let mut stream = vec![0i16; priming];
+    stream.extend_from_slice(&pcm);
+    let packets = stream.len().div_ceil(frame);
+    stream.resize(packets * frame, 0);
+    let encoded: Vec<Vec<u8>> = stream.chunks(frame).map(alac_packet).collect();
+
+    let mut desc = 48_000f64.to_be_bytes().to_vec();
+    desc.extend_from_slice(b"alac");
+    for v in [1u32, 0, frame as u32, 1, 0] {
+        desc.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut kuki = (frame as u32).to_be_bytes().to_vec();
+    kuki.extend_from_slice(&[0, 16, 40, 10, 14, 1]);
+    kuki.extend_from_slice(&255u16.to_be_bytes());
+    let biggest = encoded.iter().map(Vec::len).max().unwrap() as u32;
+    for v in [biggest, 0, 48_000] {
+        kuki.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut pakt = (packets as i64).to_be_bytes().to_vec();
+    pakt.extend_from_slice(&(pcm.len() as i64).to_be_bytes());
+    pakt.extend_from_slice(&(priming as i32).to_be_bytes());
+    let remainder = packets * frame - priming - pcm.len();
+    pakt.extend_from_slice(&(remainder as i32).to_be_bytes());
+    for p in &encoded {
+        pakt.extend(ber(p.len() as u64));
+    }
+    pakt.extend_from_slice(&[0, 0]);
+    let mut data = 0u32.to_be_bytes().to_vec();
+    for p in &encoded {
+        data.extend_from_slice(p);
+    }
+    let mut file = b"caff\x00\x01\x00\x00".to_vec();
+    file.extend(caf_chunk(b"desc", &desc));
+    file.extend(caf_chunk(b"kuki", &kuki));
+    file.extend(caf_chunk(b"pakt", &pakt));
+    file.extend(caf_chunk(b"data", &data));
+    file.push(0);
+    let path = scratch("libsndfile-alac.caf");
+    std::fs::write(&path, &file).unwrap();
+
+    let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((sr, y.len()), (48_000, pcm.len()));
+    let worst = y
+        .iter()
+        .zip(&pcm)
+        .map(|(a, &b)| (a - b as f32 / 32768.0).abs())
+        .fold(0f32, f32::max);
+    assert!(worst < 1e-6, "{worst}");
+}
+
+#[test]
+fn float_aiff_c_with_its_type_in_upper_case_is_read() {
+    // Apple and libsndfile write the float type as FL32; symphonia took
+    // only fl32
+    let x = speech(48_000, 0.5);
+    let mut comm = 1u16.to_be_bytes().to_vec();
+    comm.extend_from_slice(&(x.len() as u32).to_be_bytes());
+    comm.extend_from_slice(&32u16.to_be_bytes());
+    comm.extend_from_slice(&[0x40, 0x0e, 0xbb, 0x80, 0, 0, 0, 0, 0, 0]);
+    comm.extend_from_slice(b"FL32");
+    // its name, a Pascal string padded to an even length
+    comm.extend_from_slice(b"\x0c32-bit float\x00");
+    let mut ssnd = vec![0u8; 8];
+    for v in &x {
+        ssnd.extend_from_slice(&v.to_be_bytes());
+    }
+    let mut body = b"AIFC".to_vec();
+    for (kind, chunk) in [
+        (b"FVER", &0xa280_5140u32.to_be_bytes()[..]),
+        (b"COMM", &comm[..]),
+        (b"SSND", &ssnd[..]),
+    ] {
+        body.extend_from_slice(kind);
+        body.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        body.extend_from_slice(chunk);
+    }
+    let mut file = b"FORM".to_vec();
+    file.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    file.extend(body);
+    let path = scratch("float.aifc");
+    std::fs::write(&path, &file).unwrap();
+
+    let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((sr, y), (48_000, x));
+}
+
+// An Ogg file with another stream beside the Opus one, as a video in Ogg
+// has: its first page and its last page are the other stream's.
+
+fn ogg_crc(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in bytes {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn ogg_page(flags: u8, granule: i64, serial: u32, sequence: u32, body: &[u8]) -> Vec<u8> {
+    assert!(body.len() < 255);
+    let mut page = b"OggS\x00".to_vec();
+    page.push(flags);
+    page.extend_from_slice(&granule.to_le_bytes());
+    page.extend_from_slice(&serial.to_le_bytes());
+    page.extend_from_slice(&sequence.to_le_bytes());
+    page.extend_from_slice(&[0; 4]);
+    page.push(1);
+    page.push(body.len() as u8);
+    page.extend_from_slice(body);
+    let crc = ogg_crc(&page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    page
+}
+
+#[test]
+fn the_opus_length_is_read_from_the_opus_stream_of_a_file_with_another() {
+    let x = speech(48_000, 1.5);
+    let path = scratch("with-other-stream.ogg");
+    ogg_opus(&path, &x, 48_000, 1, false);
+    let opus = std::fs::read(&path).unwrap();
+    // a stream no decoder here knows: its header page first, its last page
+    // last, with a granule position that is no count of Opus samples
+    let other = 0x5eed_u32;
+    let mut file = ogg_page(0x02, 0, other, 0, b"\x80unknown codec");
+    file.extend_from_slice(&opus);
+    file.extend(ogg_page(0x04, 4_000, other, 1, b"end"));
+    std::fs::write(&path, &file).unwrap();
+
+    let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((sr, y.len()), (48_000, x.len()));
 }

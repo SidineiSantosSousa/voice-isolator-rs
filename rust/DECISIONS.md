@@ -634,3 +634,39 @@ voice lines up with the input (no lag by cross-correlation) at its length. A son
 stereo) took, file read and written included: the Voice Isolator 17.6 s on the RX 7900 XT, DTLN 4.8 s on
 it, DeepFilterNet3 11.1 s on the CPU; the Voice Isolator's voice is the same, bit for bit, before and
 after the review's fixes.
+
+**After installing it.** A test of the installed 1.3.0 (an upgrade over a running 1.2.0, every model and
+processor, both languages, the command line, the installed files) found the outputs right everywhere (the
+voice plus the background is the input to 1e-7, no lag, nothing overwritten, the bundled models used), and
+these, all fixed:
+- The page in a narrow window: a row's **Background** button and its **×** went past the edge, an error
+  was cut, and so were the **Save in** buttons. A row is now two lines (the name, then its state, wrapped),
+  the folder is shortened with the whole path on hover, and the note on names sits under the grid.
+- Errors were symphonia's, in English, in the Portuguese window. They are said in the window's language,
+  without the decoder's words (`files_page::explain`); the raw error is on hover.
+- "Modelo carregado" mixed the languages and named the processor in its own way: it is now "na CPU (uma
+  thread)", "(n threads)" or "na GPU …", from what the model was loaded on (`files::Place`).
+- Japanese, Chinese and Korean names were boxes: egui's fonts have none of them. Windows' fonts are added
+  as fallbacks the first time a name needs them (`gui/fonts.rs`: Microsoft YaHei, then Yu Gothic or MS
+  Gothic; Malgun Gothic), never before: each is 10 to 20 MB and the program stays in the tray all day.
+- Three formats symphonia 0.5 misreads (`audio_fixes.rs`): ALAC in CAF as libsndfile writes it (its packet
+  table is padded past its entries, and a byte follows the last chunk; the reader said "end of stream") is
+  shown to it rebuilt, and cut to the packet table's priming and valid frames (AAC in CAF stays
+  unread: Apple's magic cookie is an MPEG-4 descriptor, which symphonia's AAC decoder does not take); float AIFF-C with its type in capitals (`FL32`, as Apple and libsndfile write it) is read with the
+  four bytes in lower case; an Ogg Opus voice note of one page kept 648 samples of padding at its end and
+  is cut to its last granule position less the pre-skip.
+- The command line had no `--version`, named the file twice on a FAIL line, and its `--help`, like
+  `THIRD_PARTY.md`, said the light models are downloaded on first use: the installer ships them.
+- An adversarial review of these fixes (three reviewers, each finding checked by another agent) confirmed
+  five more, fixed: the Opus length was read from the stream of the file's first page, which in an Ogg
+  with a video is the video's (its audio would have been cut to a fraction of a second), and is now read
+  from the Opus track's own stream; Simplified Chinese characters that Yu Gothic lacks were still boxes
+  (Microsoft YaHei is now the first of these fonts, kana included: Yu Gothic's characters
+  came out smaller and higher than the window's letters, YaHei's and Malgun's line up with them); the output folder's name was not looked at for
+  fonts; the self-check's language was saved into the settings file; and the README said AAC in CAF is
+  read. A FAIL line for a file that cannot be opened named it twice, and `THIRD_PARTY.md` placed the
+  licences in the `models` folder: both fixed.
+Checks: `tests/media.rs` builds an ALAC CAF as libsndfile writes it (with priming frames), a float AIFF-C
+with `FL32`, an Ogg whose first and last pages belong to another stream than the Opus one, and holds the
+voice note of one page to its exact length; each fails without its fix. A unit test keeps the
+self-check's language out of the settings file.

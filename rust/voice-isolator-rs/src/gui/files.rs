@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use voice_isolator::audio::{self, Subtype};
+use voice_isolator::backend::Device;
 use voice_isolator::engine::{Engine, EngineKind, EngineOptions};
 use voice_isolator::isolator::{Mode, Options, VoiceIsolator};
 use voice_isolator::registry;
@@ -107,12 +108,39 @@ enum Loaded {
 }
 
 impl Loaded {
-    fn describe(&self) -> String {
-        match self {
-            Loaded::Offline(vi) => format!("Voice Isolator, {}", vi.model.device.describe()),
-            Loaded::Light(engine) => engine.processor(),
-        }
+    /// The model, and where it runs, for the page to say in its language.
+    fn place(&self) -> (EngineKind, Place) {
+        let (kind, device, threads) = match self {
+            Loaded::Offline(vi) => (
+                EngineKind::VoiceIsolator,
+                vi.model.device.clone(),
+                rayon::current_num_threads(),
+            ),
+            Loaded::Light(engine) => match engine.as_ref() {
+                // the light engines run on one thread of the CPU
+                Engine::Dtln(d) => (EngineKind::Dtln, d.device.clone(), 1),
+                Engine::DeepFilterNet(d) => (EngineKind::DeepFilterNet, d.device(), 1),
+                Engine::VoiceIsolator(vi) => {
+                    (EngineKind::VoiceIsolator, vi.model.device.clone(), 1)
+                }
+                Engine::Windowed(w) => (EngineKind::VoiceIsolator, w.model.model.device.clone(), 1),
+            },
+        };
+        let place = match device {
+            Device::Cpu => Place::Cpu(threads),
+            gpu => Place::Gpu(gpu.describe()),
+        };
+        (kind, place)
     }
+}
+
+/// Where a model runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Place {
+    /// On the CPU, with this many threads.
+    Cpu(usize),
+    /// On a GPU, as it describes itself: "rocm:0 (AMD Radeon RX 7900 XT)".
+    Gpu(String),
 }
 
 /// What the thread tells the window.
@@ -121,8 +149,8 @@ pub enum Report {
     /// A model is being loaded on a processor (the first file, or the model
     /// or the processor changed).
     Loading(EngineKind, String),
-    /// It is loaded: the processor as it describes itself.
-    Loaded(String),
+    /// It is loaded: which model, and where.
+    Loaded(EngineKind, Place),
     /// It was let go after a while unused.
     Unloaded,
     State(usize, JobState),
@@ -289,7 +317,8 @@ fn process(
                 };
             }
         };
-        tell(Report::Loaded(model.describe()));
+        let (kind, place) = model.place();
+        tell(Report::Loaded(kind, place));
         *loaded = Some((key, model));
     }
     let model = &loaded.as_ref().expect("loaded above").1;

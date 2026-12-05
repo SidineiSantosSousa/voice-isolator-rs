@@ -145,9 +145,11 @@ earlier run or by one that appeared meanwhile, gets a number, ` (2)`, ` (3)`, th
 video gives a WAV of its voice; putting it back into the video takes a video editor.
 
 What it reads: WAV, FLAC, MP3, MP2, Ogg Vorbis and Opus (WhatsApp voice notes, `.opus`), AAC and ALAC in
-MP4/M4A/MOV and raw `.aac`, Matroska and WebM (Opus, Vorbis, AAC, FLAC, PCM), AIFF, CAF and ADPCM WAV. The
-audio track of a video is found wherever it is; the channels are averaged. What it does not read, and says
-so in the list: WMA, AC-3, E-AC-3 and DTS (the 5.1 sound of most films), AAC of more than two channels, and
+MP4/M4A/MOV and raw `.aac`, Matroska and WebM (Opus, Vorbis, AAC, FLAC, PCM), AIFF and AIFF-C (integer and
+float), CAF (PCM and ALAC) and ADPCM WAV. The audio track of a video is found wherever it is; the channels
+are averaged. Names in Japanese, Chinese or Korean show in the list with a font of Windows, and the reason a
+file failed is given in the window's language. What it does not read, and says
+so in the list: AAC in CAF, WMA, AC-3, E-AC-3 and DTS (the 5.1 sound of most films), AAC of more than two channels, and
 a QuickTime `.mov` old enough to have no `ftyp` box. A file cut short (a recording stopped by a crash, a
 partial download) gives the audio it holds, up to the cut, when it is Matroska, WebM, MP4 or MP3. HE-AAC is decoded without its high band, so the voice
 comes out band-limited to about 11 kHz. A WAV file holds at most about 6 hours of float audio at 48 kHz;
@@ -258,8 +260,8 @@ voice-isolate in_dir/ out_dir/ --device rocm --num-shards 2 --shard 0
 | `dtln` | DTLN, a light noise suppressor: 16 kHz (the voice up to 8 kHz) | any processor, an integrated GPU included | 8 % of the Radeon of a Ryzen 7 7800X3D, 2 % of one CPU thread |
 | `deepfilternet` | DeepFilterNet3, a light noise suppressor: 48 kHz | the CPU, one thread; a GPU when `--device` names one, an integrated GPU included | 4 % of one CPU thread; 10 to 13 % of real time on the Radeon of a Ryzen 7 7800X3D |
 
-The two light engines are other projects' models, downloaded from them on first use
-([`../THIRD_PARTY.md`](../THIRD_PARTY.md)). `voice-isolate --live --live-engine dtln --device rocm:1 --as-microphone`
+The two light engines are other projects' models: the installer ships their files, and otherwise they
+are downloaded from them on first use ([`../THIRD_PARTY.md`](../THIRD_PARTY.md)). `voice-isolate --live --live-engine dtln --device rocm:1 --as-microphone`
 is a noise-suppressed microphone on the integrated GPU. DeepFilterNet3 runs there too
 (`--live-engine deepfilternet --device rocm:1`), with the same audio as on the CPU, but it is cheaper on the
 CPU, which is where `auto` puts it: on a GPU its cost is the sixty small kernels of a frame, not the

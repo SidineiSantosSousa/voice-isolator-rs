@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, RichText};
 use voice_isolator::engine::EngineKind;
 
 use super::dialog;
-use super::files::{Job, JobState, Report, Request, Worker};
+use super::files::{Job, JobState, Place, Report, Request, Worker};
 use super::naming;
 use super::{model_name, Gui, Page, GREEN, RED, YELLOW};
 
@@ -19,7 +19,7 @@ pub enum ModelState {
     NotLoaded,
     /// This model, on this processor (`cpu`, `rocm:N`).
     Loading(EngineKind, String),
-    Loaded(String),
+    Loaded(EngineKind, Place),
 }
 
 /// What a drop or a pick gave, once looked through: the files to queue, the
@@ -198,7 +198,7 @@ impl FileQueue {
             for report in worker.poll() {
                 match report {
                     Report::Loading(kind, spec) => self.model = ModelState::Loading(kind, spec),
-                    Report::Loaded(what) => self.model = ModelState::Loaded(what),
+                    Report::Loaded(kind, place) => self.model = ModelState::Loaded(kind, place),
                     Report::Unloaded => self.model = ModelState::NotLoaded,
                     Report::State(id, state) => {
                         if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
@@ -225,6 +225,114 @@ impl FileQueue {
                 .send(request);
         }
     }
+}
+
+/// Why a file failed, as the list says it: in the page's language, and
+/// without what the decoder library adds to its own errors ("unsupported
+/// feature: core (probe): …"), which means nothing to the person. The
+/// thread's words are English, shared with the command line; the row shows
+/// them on hover. A message of the system (access denied, a missing path)
+/// comes as Windows says it, in the system's language.
+pub fn explain(error: &str, portuguese: bool) -> String {
+    let tr = |pt: &str, en: &str| {
+        if portuguese {
+            pt.to_string()
+        } else {
+            en.to_string()
+        }
+    };
+    // fixed reasons, the decoder's tail dropped
+    let fixed: [(&str, &str, &str); 12] = [
+        (
+            "not an audio or video format this program reads",
+            "não é um formato de áudio ou vídeo que o programa leia",
+            "not an audio or video format this program reads",
+        ),
+        (
+            "its audio is in a codec this program cannot decode",
+            "o áudio está num codec que o programa não decodifica (AC-3, E-AC-3, DTS ou outro)",
+            "its audio is in a codec this program cannot decode (AC-3, E-AC-3, DTS or another)",
+        ),
+        (
+            "the file has no audio track",
+            "o arquivo não tem faixa de áudio",
+            "the file has no audio track",
+        ),
+        (
+            "no audio track that can be decoded",
+            "nenhuma faixa de áudio que o programa decodifique",
+            "no audio track that can be decoded",
+        ),
+        (
+            "the file is damaged or cut short",
+            "o arquivo está danificado ou incompleto",
+            "the file is damaged or cut short",
+        ),
+        (
+            "no packet of the file could be decoded",
+            "nenhum trecho do arquivo pôde ser decodificado",
+            "no packet of the file could be decoded",
+        ),
+        (
+            "the sample rate changes inside the stream",
+            "a taxa de amostragem muda no meio do arquivo",
+            "the sample rate changes inside the file",
+        ),
+        (
+            "the file has no audio",
+            "o arquivo não tem áudio",
+            "the file has no audio",
+        ),
+        (
+            "the file is too long for a WAV file",
+            "o arquivo é longo demais para um WAV (mais de umas 6 horas a 48 kHz)",
+            "the file is too long for a WAV file (more than about 6 hours at 48 kHz)",
+        ),
+        (
+            "the isolation thread stopped",
+            "o processamento parou de forma inesperada",
+            "the isolation stopped unexpectedly",
+        ),
+        (
+            "the processor failed while isolating this file",
+            "o processador falhou ao isolar este arquivo",
+            "the processor failed while isolating this file",
+        ),
+        (
+            "no free name for the outputs",
+            "nenhum nome livre para os resultados",
+            "no free name for the outputs",
+        ),
+    ];
+    for (key, pt, en) in fixed {
+        if error.starts_with(key) {
+            return tr(pt, en);
+        }
+    }
+    // "<doing> <what>: <the system's reason>": the doing translated, the
+    // rest kept (a folder, Windows's own words)
+    let doing: [(&str, &str, &str); 6] = [
+        (
+            "writing in ",
+            "não foi possível gravar em ",
+            "could not write in ",
+        ),
+        ("writing ", "não foi possível gravar ", "could not write "),
+        ("creating ", "não foi possível criar ", "could not create "),
+        ("opening ", "não foi possível abrir ", "could not open "),
+        (
+            "loading the Voice Isolator",
+            "não foi possível carregar o Voice Isolator",
+            "could not load the Voice Isolator",
+        ),
+        ("loading ", "não foi possível carregar ", "could not load "),
+    ];
+    for (key, pt, en) in doing {
+        if let Some(rest) = error.strip_prefix(key) {
+            return format!("{}{rest}", tr(pt, en));
+        }
+    }
+    error.to_string()
 }
 
 /// A file's name, for a row of the list.
@@ -366,6 +474,30 @@ impl Gui {
         });
     }
 
+    /// Names the window's fonts cannot draw (Japanese, Chinese, Korean)
+    /// get a Windows font, the first time one appears: in the queue, or
+    /// among what a drop refused.
+    pub(super) fn cover_names(&mut self, ctx: &egui::Context) {
+        let next = self.files.jobs.iter().map(|j| j.id + 1).max().unwrap_or(0);
+        let fresh: Vec<String> = self
+            .files
+            .jobs
+            .iter()
+            .filter(|j| j.id >= self.fonts.checked)
+            .map(|j| j.source.to_string_lossy().into_owned())
+            .chain(self.files.refused.iter().cloned())
+            .chain(self.files.empty_folders.iter().cloned())
+            .chain(
+                self.files
+                    .folder
+                    .iter()
+                    .map(|f| f.to_string_lossy().into_owned()),
+            )
+            .collect();
+        self.fonts.checked = self.fonts.checked.max(next);
+        self.fonts.cover(ctx, fresh.iter().map(String::as_str));
+    }
+
     /// The page.
     pub(super) fn files_ui(&mut self, ui: &mut egui::Ui) {
         ui.small(self.tr(
@@ -445,16 +577,20 @@ impl Gui {
             );
         }
         if !self.files.empty_folders.is_empty() {
+            let text = if self.files.empty_folders.len() == 1 {
+                self.tr(
+                    "Nenhum áudio ou vídeo que o programa leia nesta pasta (as subpastas não são abertas):",
+                    "No audio or video the program reads in this folder (subfolders are not opened):",
+                )
+            } else {
+                self.tr(
+                    "Nenhum áudio ou vídeo que o programa leia nestas pastas (as subpastas não são abertas):",
+                    "No audio or video the program reads in these folders (subfolders are not opened):",
+                )
+            };
             ui.colored_label(
                 YELLOW,
-                format!(
-                    "{} {}",
-                    self.tr(
-                        "Nenhum áudio ou vídeo que o programa leia nesta pasta (as subpastas não são abertas):",
-                        "No audio or video the program reads in this folder (subfolders are not opened):"
-                    ),
-                    self.files.empty_folders.join(", ")
-                ),
+                format!("{text} {}", self.files.empty_folders.join(", ")),
             );
         }
     }
@@ -515,14 +651,23 @@ impl Gui {
                 ui.end_row();
 
                 ui.label(self.tr("Salvar em", "Save to"));
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    // a long folder is cut short (whole on hover) and the
+                    // buttons go below it: everything stays in the window
+                    ui.set_max_width(ui.available_width());
                     let shown = match &self.files.folder {
                         Some(folder) => folder.display().to_string(),
                         None => self
                             .tr("a mesma pasta de cada arquivo", "the folder of each file")
                             .to_string(),
                     };
-                    ui.label(shown);
+                    // room left for the buttons beside it when it is short
+                    let room = (ui.available_width() - 240.0).max(120.0);
+                    ui.scope(|ui| {
+                        ui.set_max_width(room);
+                        ui.add(egui::Label::new(&shown).truncate())
+                            .on_hover_text(&shown);
+                    });
                     let label = self.tr("Escolher pasta…", "Choose folder…");
                     let open = self.files.choosing_folder.is_none();
                     if ui.add_enabled(open, egui::Button::new(label).small()).clicked() {
@@ -548,13 +693,19 @@ impl Gui {
                         "Also save the background (what was removed)",
                     );
                     ui.checkbox(&mut self.files.background, label);
-                    ui.small(self.tr(
-                        "Nomes: <arquivo>_clean.wav e <arquivo>_clean_background.wav. Nada é sobrescrito: um nome em uso ganha um número.",
-                        "Names: <file>_clean.wav and <file>_clean_background.wav. Nothing is overwritten: a name in use gets a number.",
-                    ));
                 });
                 ui.end_row();
             });
+        ui.add(
+            egui::Label::new(
+                RichText::new(self.tr(
+                    "Nomes: <arquivo>_clean.wav e <arquivo>_clean_background.wav. Nada é sobrescrito: um nome em uso ganha um número.",
+                    "Names: <file>_clean.wav and <file>_clean_background.wav. Nothing is overwritten: a name in use gets a number.",
+                ))
+                .small(),
+            )
+            .wrap(),
+        );
         let after = (
             self.files.engine,
             self.files.processor.clone(),
@@ -569,17 +720,29 @@ impl Gui {
     fn files_list(&mut self, ui: &mut egui::Ui) {
         match &self.files.model {
             ModelState::Loading(kind, spec) => {
+                let place = if spec == "cpu" {
+                    self.tr("na CPU", "on the CPU").to_string()
+                } else {
+                    format!("{} {spec}", self.tr("na GPU", "on the GPU"))
+                };
                 ui.small(format!(
-                    "{} {} {} {spec}…",
+                    "{} {} {place}…",
                     self.tr("Carregando o", "Loading"),
                     model_name(*kind),
-                    self.tr("em", "on")
                 ));
             }
-            ModelState::Loaded(what) => {
+            ModelState::Loaded(kind, place) => {
+                let place = match place {
+                    Place::Cpu(1) => self
+                        .tr("na CPU (uma thread)", "on the CPU (one thread)")
+                        .to_string(),
+                    Place::Cpu(n) => format!("{} ({n} threads)", self.tr("na CPU", "on the CPU")),
+                    Place::Gpu(gpu) => format!("{} {gpu}", self.tr("na GPU", "on the GPU")),
+                };
                 ui.small(format!(
-                    "{}: {what}",
-                    self.tr("Modelo carregado", "Model loaded")
+                    "{}: {} {place}",
+                    self.tr("Modelo carregado", "Model loaded"),
+                    model_name(*kind),
                 ));
             }
             ModelState::NotLoaded => {}
@@ -590,17 +753,35 @@ impl Gui {
         ui.separator();
         let mut remove = None;
         for job in &self.files.jobs {
+            let removable = job.state == JobState::Queued || job.state.finished();
+            // the name, cut short to the window, with the × that takes the
+            // row off at the right
             ui.horizontal(|ui| {
-                // the name at the left of its column, cut short if it is long
+                let room = (ui.available_width() - if removable { 28.0 } else { 0.0 }).max(60.0);
                 ui.allocate_ui_with_layout(
-                    egui::vec2(200.0, 18.0),
+                    egui::vec2(room, 18.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.set_min_width(200.0);
+                        ui.set_min_width(room);
                         ui.add(egui::Label::new(name_of(&job.source)).truncate())
                             .on_hover_text(job.source.display().to_string());
                     },
                 );
+                if removable
+                    && ui
+                        .small_button("×")
+                        .on_hover_text(self.tr("Tirar da lista", "Remove from the list"))
+                        .clicked()
+                {
+                    remove = Some(job.id);
+                }
+            });
+            // what became of it, and what can be done with it: on as many
+            // lines as the window needs
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(ui.available_width());
+                ui.add_space(14.0);
+                let bar = (ui.available_width() - 8.0).clamp(80.0, 260.0);
                 match &job.state {
                     JobState::Queued => {
                         ui.weak(self.tr("na fila", "queued"));
@@ -608,14 +789,14 @@ impl Gui {
                     JobState::Reading(done) => {
                         ui.add(
                             egui::ProgressBar::new(*done as f32)
-                                .desired_width(170.0)
+                                .desired_width(bar)
                                 .text(self.tr("lendo o arquivo…", "reading the file…")),
                         );
                     }
                     JobState::Isolating { done, seconds } => {
                         ui.add(
                             egui::ProgressBar::new(*done as f32)
-                                .desired_width(170.0)
+                                .desired_width(bar)
                                 .text(format!("{:.0}% · {}", 100.0 * done, clock(*seconds)))
                                 .fill(GREEN),
                         );
@@ -663,24 +844,26 @@ impl Gui {
                         }
                     }
                     JobState::Failed(error) => {
-                        ui.colored_label(RED, self.tr("erro", "error"))
+                        ui.colored_label(RED, self.tr("erro:", "error:"))
                             .on_hover_text(error);
-                        ui.small(RichText::new(error).color(Color32::GRAY))
-                            .on_hover_text(error);
+                        // the reason in the page's language, whole, wrapped;
+                        // the program's own words on hover
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(explain(error, self.portuguese))
+                                    .small()
+                                    .color(Color32::GRAY),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_text(error);
                     }
                     JobState::Cancelled => {
                         ui.weak(self.tr("cancelado", "cancelled"));
                     }
                 }
-                if (job.state == JobState::Queued || job.state.finished())
-                    && ui
-                        .small_button("×")
-                        .on_hover_text(self.tr("Tirar da lista", "Remove from the list"))
-                        .clicked()
-                {
-                    remove = Some(job.id);
-                }
             });
+            ui.add_space(4.0);
         }
         if let Some(id) = remove {
             self.files.jobs.retain(|j| j.id != id);
@@ -707,5 +890,41 @@ impl Gui {
                 self.files.clear_finished();
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::explain;
+
+    #[test]
+    fn a_failure_is_told_in_the_page_language_without_the_decoder_words() {
+        let probe = "not an audio or video format this program reads: unsupported feature: core (probe): no suitable format reader found";
+        assert_eq!(
+            explain(probe, true),
+            "não é um formato de áudio ou vídeo que o programa leia"
+        );
+        assert_eq!(
+            explain(probe, false),
+            "not an audio or video format this program reads"
+        );
+        assert_eq!(
+            explain("the file has no audio track", true),
+            "o arquivo não tem faixa de áudio"
+        );
+        assert_eq!(
+            explain("the file has no audio", true),
+            "o arquivo não tem áudio"
+        );
+        assert_eq!(
+            explain("writing in D:\\Saída: Acesso negado. (os error 5)", true),
+            "não foi possível gravar em D:\\Saída: Acesso negado. (os error 5)"
+        );
+        assert_eq!(
+            explain("loading DTLN: no such file", false),
+            "could not load DTLN: no such file"
+        );
+        // what it does not know stays as it is
+        assert_eq!(explain("something else", true), "something else");
     }
 }
