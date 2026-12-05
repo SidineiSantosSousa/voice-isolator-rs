@@ -169,6 +169,18 @@ fn fetch(
     sha256: Option<&str>,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
+    fetch_observed(url, path, label, sha256, cancel, &mut |_| {})
+}
+
+/// `fetch`, telling `arrived` the bytes of each read as they come.
+pub fn fetch_observed(
+    url: &str,
+    path: &std::path::Path,
+    label: &str,
+    sha256: Option<&str>,
+    cancel: Option<&AtomicBool>,
+    arrived: &mut dyn FnMut(usize),
+) -> Result<()> {
     let folder = path
         .parent()
         .map(|p| p.to_path_buf())
@@ -213,6 +225,7 @@ fn fetch(
                 break;
             }
             out.write_all(&buf[..n])?;
+            arrived(n);
         }
         out.flush()?;
         drop(out);

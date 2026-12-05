@@ -736,3 +736,82 @@ at about 74, 35 and 19 %). Found and fixed:
 - "Output path is a directory" named the path with two kinds of separators: one now.
 Left as they are: IMA and MS ADPCM WAV files decode a little differently from libsndfile (as ffmpeg's
 decoder does; the difference is below the codec's own error).
+
+## ADR-025: An interpreter on the Main page: what is said comes out in English, in the speaker's voice, and version 1.4.0
+Status: accepted (2026-12-05)
+Context: the user asked for the Main page to translate into another language, in real time, what is said
+into the microphone (after the isolation or without it), and named
+[debpalash/voicestudio](https://github.com/debpalash/voicestudio) ("dubbing and voice cloning") as the
+reference. Asked which language and which voice, they chose English, spoken with their own voice when
+there is one, and allowed the download of the models that takes (about 680 MB).
+Decision:
+- **What the reference is, and what was taken from it.** It dubs files: a Python program (AGPL-3.0) that
+  transcribes a recording, translates the text and speaks it with a cloned voice, each stage a large model
+  on a GPU. Nothing of it runs live, and its licence does not allow its code here. What was taken is the
+  chain (hear, translate, speak with the speaker's voice); the stages are other models, small enough to
+  run on the CPU beside a live session, and the code is this crate's own.
+- **The chain** (`src/interp.rs`), fed with the session's output, 16 kHz:
+  1. *Sentences*: Silero VAD. A sentence ends at 0.45 s of silence, or at 12 s without one.
+  2. *Hearing*: NVIDIA Parakeet TDT 0.6b v3 (int8): 25 European languages, the language found by the
+     model, punctuation written.
+  3. *Translating*: OPUS-MT ROMANCE-en (Marian), the quantized ONNX export: an encoder and a decoder
+     with its memory, decoded greedily a sentence at a time (`src/interp/translate.rs`); its SentencePiece
+     tokenizer is `src/interp/unigram.rs` (Viterbi over the pieces' scores).
+  4. *Speaking*: Kyutai Pocket TTS (int8), which speaks English with the voice of a few seconds of
+     reference speech: the first 8 s the person says, kept in `own-voice.wav` for later sessions
+     (`forget_own_voice` deletes it).
+  The first, second and fourth run through sherpa-onnx's C library, loaded at run time with `libloading`
+  (its build is MSVC's; this crate's is GNU: a DLL boundary is the one place they meet); the third through
+  the `ort` crate on the ONNX Runtime the same archive brings, so one runtime is loaded once. The structures
+  of the C interface are written from its header by `tools/sherpa_bindings.py` and their sizes are held by a
+  test against the sizes a C compiler gives; another version of the library is refused when it loads.
+- **In the session** (`live.rs`). After the engine and the intensity, the block that would be sent goes
+  to the interpreter and what comes back, sample for sample, is the translation being said, or silence.
+  The work is on a thread of its own: the audio loop only exchanges blocks, and never waits for a model.
+  Until the models are read (a few seconds) the voice goes through as before; if they fail, it goes on
+  going through and the window says why. Bypass gives the interpreter the microphone as it is, Mute
+  silences what it says, and listening plays what applications get: the English.
+- **A sentence at a time, not word by word.** Portuguese and English order their words differently, and
+  a voice that starts before the sentence is known has to take words back. Waiting for the pause costs
+  the delay of an interpreter (below) and gives whole, correct sentences.
+- **The pieces are fetched, not shipped.** 681 MB of other projects' files (965 MB unpacked), under their own licences
+  (CC-BY-4.0, Apache-2.0, MIT: `THIRD_PARTY.md`), would more than double the installer for something not
+  everyone turns on. Turned on without them, the window says what is needed and how much, and fetches on
+  **Download** only: each file from its project at a fixed release or commit, checked against a SHA-256,
+  archives unpacked to the files that are used (`src/interp/pieces.rs`). A fetch that is cancelled goes on
+  later from the pieces it finished.
+- **The window.** A third switch beside Mute and Bypass, "Intérprete (inglês)", saved as `interpret`;
+  under it one of: what is needed and the button, the progress of the fetch, "comes in when the session
+  is running", "loading", the last sentence heard and said, sentences skipped, the voice being learnt
+  (x of 8 s), and **Forget my voice**. A self-check never turns it on.
+- **The command line.** `--live-interpret` and `--fetch-interpreter`; a live session prints `heard:` and
+  `said:` for each sentence.
+Measured (Ryzen 7 7800X3D, four threads, with a DTLN session on the CPU beside it; a recording of 27.5 s
+of Portuguese, five sentences, made with a Windows voice): per sentence, hearing about 0.27 s,
+translating 0.15 s, speaking 0.5 s; with the 0.45 s of silence that ends a sentence, the English starts
+one to two seconds after the person stops. The session's load stayed at 2 %, with no gap. Every sentence
+was heard and translated right, and the English that came out, given back to the recognizer, read as the
+translator wrote it. The fetch of all the pieces took 30 s on this connection and left the same files as
+a download by hand.
+Limits, as they are:
+- English only as the language spoken, and Romance languages as the ones translated. Pocket TTS speaks
+  English; a voice for Portuguese or Japanese (Supertonic 3: 31 languages, preset voices, not the
+  person's) and the translator of the other direction (`opus-mt-en-ROMANCE`) are the next pieces, and each
+  is a new download to ask the person for.
+- The voice is given whole at the end of a sentence: Pocket TTS, as sherpa-onnx runs it, does not hand
+  the audio out as it is made. A long sentence therefore waits for all of it.
+- A question said flatly is heard as a statement. A sentence of one word may be dropped as a cough.
+- On speakers the English is heard by the microphone and interpreted again: headphones.
+- The CPU only: sherpa-onnx has no GPU build for Windows, and the three models are small enough.
+- 64-bit Windows on x86 only: the library is fetched as built for it.
+- The models' files must be in a folder Windows can name in ASCII: for a user folder that is not, the
+  short (8.3) name is tried.
+- Only Portuguese was tried. The other languages rest on the models' own lists.
+Checks: unit tests for the tokenizer (the pieces of a text and back), the cutting into sentences, the
+structures' sizes, the pieces' list (source, checksum, one file each, the total the window announces),
+the unpacking (`tests/interp/bundle.tar.bz2`: the wanted files under their new names, a missing one
+named, nothing left by a cancelled one), the own voice (the first seconds, kept and forgotten), the
+exchange before the models are ready, and the window (the switch reaches the session only with its
+pieces there, never in a self-check, and is saved). `tests/interp.rs` runs the whole chain on real
+pieces and a recording when both are given (`VOICE_ISOLATOR_INTERPRETER`, `…_WAV`), and is skipped, saying
+so, otherwise: no test downloads 681 MB.

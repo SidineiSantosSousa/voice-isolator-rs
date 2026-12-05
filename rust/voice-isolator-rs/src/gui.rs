@@ -20,6 +20,8 @@ mod files_page;
 mod fonts;
 #[path = "gui/icon.rs"]
 mod icon;
+#[path = "gui/interpreter.rs"]
+mod interpreter;
 #[path = "gui/log.rs"]
 mod log;
 #[path = "gui/naming.rs"]
@@ -202,6 +204,8 @@ struct Gui {
     dialog_parent: Option<rfd::FileDialog>,
     /// Windows fonts added for names in Japanese, Chinese or Korean.
     fonts: fonts::Fallbacks,
+    /// The interpreter: its switch and the fetch of its pieces.
+    interpreter: interpreter::InterpreterState,
 }
 
 fn system_is_portuguese() -> bool {
@@ -282,6 +286,7 @@ impl Gui {
             files: files_page::FileQueue::new(files_processor),
             dialog_parent: None,
             fonts: fonts::Fallbacks::default(),
+            interpreter: interpreter::InterpreterState::default(),
             available: processors.iter().map(|p| p.0.clone()).collect(),
             want_running: false,
             next_attempt: None,
@@ -373,6 +378,19 @@ impl Gui {
                 gui.listen = true;
                 gui.listen_volume = 0.6;
             }
+            "interpreter" => {
+                gui.want_running = true;
+                gui.interpreter.on = true;
+                gui.interpreter.posed = Some(voice_isolator::interp::Report {
+                    stage: voice_isolator::interp::Stage::Ready,
+                    heard: "Bom dia, pessoal. Podemos começar a reunião?".into(),
+                    said: "Good morning, everyone. Can we start the meeting?".into(),
+                    sentences: 3,
+                    dropped: 0,
+                    waiting: 0.0,
+                    voice: 8.0,
+                });
+            }
             "waiting" => {
                 gui.want_running = true;
                 gui.input = MICROPHONE.into();
@@ -431,7 +449,7 @@ impl Gui {
     /// frame, since nothing is running to report it.
     fn pose(&mut self) {
         match self.demo.as_deref() {
-            Some("running") => {
+            Some("running" | "interpreter") => {
                 self.phase = Phase::Running(Box::new(LiveInfo {
                     input: "Microphone (Wireless Headset)".into(),
                     input_rate: 48_000,
@@ -563,6 +581,7 @@ impl Gui {
                 "gpu_use" => self.gpu_use = GpuUse::parse(value).unwrap_or_default(),
                 "engine" => self.engine = EngineKind::parse(value).unwrap_or_default(),
                 "listen" => self.listen = value == "1",
+                "interpret" => self.interpreter.on = value == "1",
                 // kept even while the device is away: a headset comes back
                 "listen_device" => self.listen_device = value.to_string(),
                 "listen_volume" => {
@@ -617,6 +636,7 @@ impl Gui {
             self.listen_volume,
             self.last_input
         );
+        text.push_str(&format!("interpret={}\n", u8::from(self.interpreter.on)));
         text.push_str(&self.options.lines());
         let path_text = |p: &Option<PathBuf>| {
             p.as_ref()
@@ -968,7 +988,9 @@ impl Gui {
     /// where to play the output for listening, and whether to send silence.
     /// A self-check fed from a file never listens: its audio is a test
     /// recording, and must not come out of the headset.
-    fn apply_controls(&self) {
+    fn apply_controls(&mut self) {
+        let interpret = self.interpreter_wanted();
+        self.controls.interpreter.set_on(interpret);
         self.controls.set_muted(self.muted);
         self.controls.set_bypass(self.bypass);
         self.controls.set_intensity(self.options.intensity);
@@ -1584,7 +1606,7 @@ impl Gui {
         self.drop_overlay(ctx);
         if self.session.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.files.busy() || self.files.waiting() {
+        } else if self.files.busy() || self.files.waiting() || self.interpreter.fetching() {
             // progress comes with a wake; this keeps the clock of a long
             // window and the answer of a dialog moving
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1881,7 +1903,9 @@ impl Gui {
                         "Envia o microfone sem processamento, com o mesmo atraso: para comparar com e sem o filtro.",
                         "Sends the microphone unprocessed, with the same delay: to compare with and without the filter.",
                     ));
+                self.interpreter_switch(ui);
             });
+            self.interpreter_ui(ui);
             ui.add_space(12.0);
             ui.separator();
             self.status_ui(ui);
@@ -2791,7 +2815,14 @@ mod tests {
 
     #[test]
     fn the_poses_for_the_pictures_draw_without_a_session() {
-        for pose in ["running", "stopped", "waiting", "options", "files"] {
+        for pose in [
+            "running",
+            "stopped",
+            "waiting",
+            "options",
+            "files",
+            "interpreter",
+        ] {
             let mut g = Gui::for_a_picture(pose.to_string());
             for portuguese in [true, false] {
                 g.portuguese = portuguese;
@@ -2799,7 +2830,9 @@ mod tests {
             }
             assert!(g.session.is_none() && g.notices.is_empty());
             match pose {
-                "running" => assert!(matches!(g.phase, Phase::Running(_)) && g.busy()),
+                "running" | "interpreter" => {
+                    assert!(matches!(g.phase, Phase::Running(_)) && g.busy())
+                }
                 "waiting" => assert!(matches!(g.phase, Phase::Waiting(_)) && g.busy()),
                 "options" => assert!(g.page == Page::Options && !g.busy()),
                 "files" => assert!(g.page == Page::Files && g.files.busy()),
@@ -2924,6 +2957,64 @@ mod tests {
         assert!(b.listen && b.listen_device == "Fone (sem fio)" && b.listen_volume == 0.35);
         assert_eq!(b.options, a.options);
         assert_eq!(b.settings_text(), a.settings_text());
+    }
+
+    /// A folder with every piece of the interpreter (empty files), or none.
+    fn pieces_folder(name: &str, full: bool) -> PathBuf {
+        use voice_isolator::interp::pieces::PIECES;
+        let dir = std::env::temp_dir().join(format!("vi-gui-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in PIECES.iter().flat_map(|p| p.files()).filter(|_| full) {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn the_interpreter_runs_when_it_is_on_and_its_pieces_are_there() {
+        let (full, empty) = (pieces_folder("full", true), pieces_folder("empty", false));
+        let with = |on: bool, place: &PathBuf| {
+            let mut g = gui();
+            g.interpreter.on = on;
+            g.interpreter.place = Some(place.clone());
+            g
+        };
+        // off, or on without its pieces: the session is not asked for it
+        for mut g in [with(false, &full), with(true, &empty)] {
+            g.apply_controls();
+            assert!(!g.controls.interpreter.on());
+        }
+        let mut g = with(true, &full);
+        g.apply_controls();
+        assert!(g.controls.interpreter.on());
+        // turned off, a running session is told at once
+        g.interpreter.on = false;
+        g.apply_controls();
+        assert!(!g.controls.interpreter.on());
+        // a self-check never speaks for the person
+        let mut g = with(true, &full);
+        g.self_check = Some(SelfCheck {
+            png: String::new(),
+            input_file: None,
+            press_switch: false,
+            pressed: false,
+            files: vec![],
+            begun: Instant::now(),
+            started: false,
+            requested: false,
+        });
+        g.apply_controls();
+        assert!(!g.controls.interpreter.on());
+        // the switch is kept from one run to the next; off in older files
+        let mut again = gui();
+        assert!(!again.interpreter.on);
+        again.read_settings(&with(true, &full).settings_text());
+        assert!(again.interpreter.on);
+        for dir in [full, empty] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

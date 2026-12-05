@@ -19,6 +19,7 @@ pub mod dfn_net;
 pub mod dsp;
 pub mod dtln;
 pub mod engine;
+pub mod interp;
 pub mod isolator;
 pub mod live;
 pub mod model;

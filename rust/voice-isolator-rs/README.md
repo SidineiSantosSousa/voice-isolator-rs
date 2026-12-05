@@ -45,7 +45,8 @@ time there. On the GPU the port runs both faster than real time. The original wa
 ## Installer
 
 `../installer/build-msi.ps1` builds `VoiceIsolator-<version>-x64.msi` from a release build: the two programs, the
-models, the ROCm libraries the GPU backend loads and the licences, with nothing to download afterwards. It installs
+models, the ROCm libraries the GPU backend loads and the licences, with nothing to download afterwards (but the
+[interpreter](#the-interpreter)'s pieces, fetched when it is first asked for). It installs
 for the current user (`%LOCALAPPDATA%\Programs\Voice Isolator`, a Start menu shortcut, the folder on PATH). The AMD
 graphics driver and VB-CABLE are not in it. A built package is attached to the repository's
 [releases](https://github.com/SidineiSantosSousa/voice-isolator-rs/releases), with the steps to install it: download the
@@ -92,6 +93,7 @@ The device names in these pictures are made up; everything else is the program a
 | **Start / Stop / Cancel** | Starts the session with these choices, ends it, or gives up on a start or a wait. The choices cannot be changed while a session is on. |
 | **Mute** | Sends silence. The session goes on and stays the Windows microphone. |
 | **Bypass (no filter)** | Sends the microphone unprocessed, with the same delay: to compare with and without the filter. |
+| **Interpreter (English)** | Sends what you say translated into English and spoken with your own voice, a sentence at a time: see [The interpreter](#the-interpreter). |
 | **Refresh devices**, **PT / EN** | Lists the audio devices again; switches the language. |
 
 Under the button, while a session runs:
@@ -111,6 +113,53 @@ Under the button, while a session runs:
 When the microphone, the cable, the output or the GPU that was chosen is not there (a wireless headset that
 is off, a driver not up yet at sign-in), the program waits for it, says what it is waiting for and looks
 again every three seconds. It does not take another microphone, or the CPU, in its place.
+
+### The interpreter
+
+<p align="center">
+  <img src="docs/gui/interpreter-en.png" alt="The main page with the interpreter on: under the Mute, Bypass and Interpreter buttons, the sentence heard in Portuguese and the one said in English" width="49%">
+  <img src="docs/gui/interpreter-pt.png" alt="A página principal com o intérprete ligado" width="49%">
+</p>
+
+With **Interpreter (English)** on, a running session no longer sends your voice: it sends what you said,
+translated into English and spoken with your own voice. You speak Portuguese into the microphone; Discord,
+Teams or OBS record English.
+
+- **A sentence at a time.** A sentence is taken when you pause (0.45 s of silence, or 12 s of speech without
+  one), heard, translated and spoken. The English starts one to two seconds after you stop: on four CPU threads
+  hearing takes about 0.3 s, translating 0.15 s and speaking 0.5 s. This is the pace of an interpreter, not of
+  a conversation without pauses. If you go on speaking while a sentence is being said, the next ones wait
+  their turn; past 20 s of speech waiting, a sentence is skipped and the window says so.
+- **Your voice.** The voice is made from the first 8 s you speak with the interpreter on, kept in
+  `own-voice.wav` in the interpreter's folder and used again in later sessions. **Forget my voice** deletes
+  it. Nothing of it leaves the computer: every model runs here.
+- **What it hears.** The session's output: your voice after the chosen model took the noise out, or the
+  microphone as it is with **Bypass** on. **Mute** silences the translation too.
+- **Languages.** It was tried with Portuguese. The recognizer hears 25 European languages and finds the
+  language itself; the translator is the Romance-to-English one (Portuguese, Spanish, French, Italian,
+  Romanian, Catalan and others), so those should work the same, and other languages do not. The voice speaks
+  English only.
+- **Listening to it.** Use headphones: English played by speakers is heard by the microphone and interpreted
+  again.
+- **The CPU.** The three models run on the CPU (up to four threads), beside the session's own model on the
+  GPU or the CPU. There is no GPU build of their runtime for Windows.
+
+Its pieces are other projects' models, 681 MB to download and about 1 GB on the disk, each under its own licence
+([`../THIRD_PARTY.md`](../THIRD_PARTY.md)). They are not in the installer: the first time the switch is turned
+on, the window says what it needs and its **Download** button fetches them (from the sherpa-onnx releases on
+GitHub and from Hugging Face, each checked against a SHA-256) into `%LOCALAPPDATA%\voice-isolator-rs\interpreter`
+(`VOICE_ISOLATOR_INTERPRETER` names another folder). Windows on a 64-bit Intel or AMD processor only. See
+ADR-025 in [`../DECISIONS.md`](../DECISIONS.md).
+
+From the command line:
+
+```sh
+voice-isolate --fetch-interpreter                               # fetch the pieces, and exit
+voice-isolate --live --live-interpret --device rocm:0 --as-microphone
+voice-isolate --live --live-interpret --live-engine dtln --device cpu --live-input-file speech-pt.wav
+```
+
+A live session with `--live-interpret` prints each sentence as `heard:` and `said:`.
 
 ### Files page
 
@@ -221,7 +270,8 @@ VOICE_ISOLATOR_GUI_SELFCHECK=running.png VOICE_ISOLATOR_GUI_SELFCHECK_DEMO=runni
 VOICE_ISOLATOR_GUI_ICONS=icons.png voice-isolate-gui     # the tray icon in its six states
 ```
 
-`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO` takes `running`, `stopped`, `waiting`, `options` or `files`, and
+`VOICE_ISOLATOR_GUI_SELFCHECK_DEMO` takes `running`, `stopped`, `waiting`, `options`, `files` or
+`interpreter`, and
 `VOICE_ISOLATOR_GUI_SELFCHECK_LANG` takes `pt` or `en`. Without `_DEMO` the same switch is the window's
 end-to-end check: it runs a real session and pictures it. With `VOICE_ISOLATOR_GUI_SELFCHECK_FILES` (paths
 separated by `|`) it isolates those files on the Files page instead, pictures the queue when they are done,
@@ -343,6 +393,12 @@ VOICE_ISOLATOR_GUI_SELFCHECK=gui.png voice-isolate-gui   # the window: runs a se
   a plain reference; the GPU half is skipped when HIP does not load.
 - `tests/batch.rs`: several clips at once, offline and streaming across window boundaries, against each alone.
 
+- `tests/interp.rs`: the interpreter with its real pieces: Portuguese speech goes in as a live session gives
+  it, English speech comes out and is understood when the recognizer listens to it. It runs when
+  `VOICE_ISOLATOR_INTERPRETER` (the pieces' folder) and `VOICE_ISOLATOR_INTERPRETER_WAV` (some sentences in
+  Portuguese, anyone's own recording) are set, and says it was skipped otherwise: a test never downloads the
+  pieces. `cargo run --release --example interp_probe -- <pieces> in.wav out.wav` shows each stage and its time.
+
 The golden and batch tests need the released checkpoints in the repository's `models/` folder
 (`denoiser.safetensors`, `denoiser_realtime.safetensors`); a missing one is reported as `SKIP`.
 
@@ -355,6 +411,7 @@ The golden and batch tests need the released checkpoints in the repository's `mo
 | `src/bands.rs` | `streaming._PackedBands`: the per-band encoders and heads as batched operations |
 | `src/live.rs`, `src/winmic.rs` | new: the live microphone mode and the Windows default-microphone switch |
 | `src/session.rs`, `src/gui.rs` | new: a live session on its own thread, and the window (`voice-isolate-gui`) |
+| `src/interp.rs`, `src/interp/` | new: the interpreter (sentences, recognizer, translator, voice), its pieces, and the bindings to sherpa-onnx that `tools/sherpa_bindings.py` writes from its C header |
 | `src/streaming.rs` | `streaming.Stream` |
 | `src/isolator.rs` | `isolator.VoiceIsolator` |
 | `src/weights.rs` | `isolator.read_checkpoint` (safetensors) |

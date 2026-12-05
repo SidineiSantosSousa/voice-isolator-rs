@@ -47,12 +47,23 @@ Como usar
   da GPU) ou Economico (cerca de um quarto), com o mesmo resultado.
   "Qualidade" mostra Maxima: com o Voice Isolator um arquivo e sempre
   isolado na qualidade maxima (o modelo offline, com o arquivo inteiro).
+- "Interprete (ingles)", ao lado de Silenciar e Desvio: com a sessao ativa,
+  o que voce fala em portugues sai em ingles, falado com a sua propria voz,
+  uma frase de cada vez, um a dois segundos depois de voce parar de falar.
+  A sua voz original nao e enviada enquanto ele estiver ligado.
+  Na primeira vez a janela pede para baixar os modelos do interprete
+  (681 MB de download, cerca de 1 GB no disco, de outros projetos; botao
+  "Baixar"). Tudo roda neste computador,
+  na CPU. A voz e aprendida dos primeiros 8 s que voce fala e fica guardada
+  aqui; "Esquecer minha voz" apaga. Use fones: se o ingles tocar em caixas
+  de som, o microfone ouve e traduz de novo.
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz
 -----------------------------
 - Os dois programas (voice-isolate.exe e voice-isolate-gui.exe).
-- Os modelos, na pasta models: nada e baixado da internet.
+- Os modelos, na pasta models: nada e baixado da internet, a nao ser os
+  modelos do interprete, e so quando voce clica em "Baixar".
 - As bibliotecas ROCm de codigo aberto que o modo GPU usa, na pasta rocm.
 - As licencas de tudo isso, na pasta licenses.
 

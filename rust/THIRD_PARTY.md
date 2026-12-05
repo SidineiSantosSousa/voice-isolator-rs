@@ -25,6 +25,41 @@ References:
 - H. Schröter, T. Rosenkranz, A. N. Escalante-B. and A. Maier, "DeepFilterNet:
   Perceptually Motivated Real-Time Speech Enhancement", Interspeech 2023.
 
+## The interpreter's pieces
+
+The interpreter (`--live-interpret`, "Intérprete" in the window) is made of other projects' models and of
+one library. None of it is in this repository, in its programs or in the installer: the pieces are fetched
+when the person asks for them (the window's **Download**, or `--fetch-interpreter`), each from its own
+project at a fixed release or commit, checked against a SHA-256 (`src/interp/pieces.rs`, `PIECES`), and
+kept unchanged in the cache folder (`interpreter`).
+
+| What | Project | Licence | How it is used |
+|---|---|---|---|
+| `sherpa-onnx-c-api.dll` 2.0.3 (Windows x64) | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), release `v2.0.3`, Xiaomi Corporation | Apache-2.0 | loaded at run time (`src/interp/sherpa.rs`): runs the sentence detector, the recognizer and the voice. The structures of `src/interp/sherpa_sys.rs` are written from its `c-api.h` by `tools/sherpa_bindings.py` |
+| `onnxruntime.dll` 1.28.2, in the same archive | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime) | MIT | loaded at run time: runs every model of the interpreter, the translator's through the `ort` crate |
+| Silero VAD (`silero_vad.onnx`) | [snakers4/silero-vad](https://github.com/snakers4/silero-vad), as released with sherpa-onnx (`asr-models`) | MIT | finds where a sentence ends |
+| Parakeet TDT 0.6b v3, int8 (`sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`) | [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), NVIDIA, as converted for sherpa-onnx (`asr-models`) | CC-BY-4.0 | the recognizer: speech in 25 European languages to text |
+| OPUS-MT ROMANCE-en, quantized ONNX | [Helsinki-NLP/opus-mt-ROMANCE-en](https://huggingface.co/Helsinki-NLP/opus-mt-ROMANCE-en), University of Helsinki, as converted in [Xenova/opus-mt-ROMANCE-en](https://huggingface.co/Xenova/opus-mt-ROMANCE-en), revision `f60feaab` | Apache-2.0 | the translator; its tokenizer and its decoding loop are written in `src/interp/unigram.rs` and `src/interp/translate.rs` |
+| Pocket TTS, int8 (`sherpa-onnx-pocket-tts-int8-2026-01-26`) | [kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts), Kyutai, as converted for sherpa-onnx (`tts-models`) | CC-BY-4.0 (weights), MIT (code) | the voice: speaks English with the voice of a few seconds of reference speech |
+| `ort` 2.0.0-rc.15 | [pykeio/ort](https://github.com/pykeio/ort) | MIT or Apache-2.0 | a Cargo dependency, compiled into the binaries: calls the ONNX Runtime library above (nothing of ONNX Runtime itself is compiled in) |
+| `bzip2-rs` 0.1, `tar` 0.4 | [paolobarbolini/bzip2-rs](https://github.com/paolobarbolini/bzip2-rs), [alexcrichton/tar-rs](https://github.com/alexcrichton/tar-rs) | MIT or Apache-2.0 | Cargo dependencies, compiled into the binaries: unpack the fetched archives |
+
+The voice a person hears is made from that person's own speech (the first 8 s spoken with the interpreter
+on), kept on their computer (`own-voice.wav`) and deleted with **Forget my voice**. Speaking with someone
+else's voice is not what the interpreter is for, and the models' licences and the law of the place apply to
+whoever feeds it another person's recording.
+
+[debpalash/voicestudio](https://github.com/debpalash/voicestudio) (AGPL-3.0), named as the reference when the
+interpreter was asked for, was read to see how a dubbing program chains these stages. None of its code is
+used: it dubs files, in Python, with other models.
+
+References:
+
+- Silero Team, "Silero VAD: pre-trained enterprise-grade Voice Activity Detector", 2024.
+- NVIDIA, "Parakeet TDT 0.6b v3", model card, 2025.
+- J. Tiedemann and S. Thottingal, "OPUS-MT: Building open translation services for the World", EAMT 2020.
+- Kyutai, "Pocket TTS", model card, 2026.
+
 ## In the installer only
 
 The installer package (`installer/build-msi.ps1`) also carries, unmodified, the open-source ROCm libraries the

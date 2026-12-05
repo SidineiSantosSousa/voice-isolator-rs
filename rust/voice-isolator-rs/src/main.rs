@@ -33,10 +33,10 @@ const EXTS: &[&str] = &[".wav", ".flac", ".mp3", ".ogg", ".opus"];
 )]
 struct Args {
     /// Audio file, or a directory of audio files.
-    #[arg(required_unless_present_any = ["live", "list_devices"])]
+    #[arg(required_unless_present_any = ["live", "list_devices", "fetch_interpreter"])]
     input: Option<String>,
     /// Output file, or directory for a directory input.
-    #[arg(required_unless_present_any = ["live", "list_devices"])]
+    #[arg(required_unless_present_any = ["live", "list_devices", "fetch_interpreter"])]
     output: Option<String>,
     /// Offline, single-file input: background WAV path. The default is
     /// <output-stem>_background.wav.
@@ -142,6 +142,17 @@ struct Args {
     /// instead of a microphone (to try a set-up without speaking).
     #[arg(long)]
     live_input_file: Option<String>,
+    /// Live mode: interpret. What is said in Portuguese (or Spanish, French,
+    /// Italian, another Romance language) is sent on in English, spoken a
+    /// sentence at a time with the speaker's own voice, one to two
+    /// seconds after each sentence ends. Needs the interpreter's pieces
+    /// (--fetch-interpreter).
+    #[arg(long)]
+    live_interpret: bool,
+    /// Fetch the interpreter's pieces (about 680 MB of other projects'
+    /// models, each under its own licence) into the cache folder, and exit.
+    #[arg(long)]
+    fetch_interpreter: bool,
 }
 
 struct Job {
@@ -489,10 +500,25 @@ fn run_live(args: &Args) -> Result<u8> {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+    let controls = Arc::new(live::LiveControls::default());
+    if args.live_interpret {
+        let folder = voice_isolator::interp::pieces::folder();
+        if let Some(piece) = voice_isolator::interp::pieces::missing(&folder).first() {
+            bail!(
+                "--live-interpret: the {} is not in {}. Fetch the interpreter's pieces with --fetch-interpreter.",
+                piece.name,
+                folder.display()
+            );
+        }
+        controls.interpreter.set_on(true);
+    }
+    let interpreter = controls.interpreter.clone();
+    let mut sentences = 0;
     let started = Instant::now();
     live::run(
         &engine,
         &LiveOptions {
+            controls,
             input: args.input_device.clone(),
             output: args.output_device.clone(),
             as_microphone: args.as_microphone,
@@ -521,6 +547,15 @@ fn run_live(args: &Args) -> Result<u8> {
                 println!("running; press Ctrl+C to stop");
             }
             LiveEvent::Status(s) => {
+                // the interpreter's last sentence, when there is a new one
+                let report = interpreter.report();
+                if let voice_isolator::interp::Stage::Failed(why) = &report.stage {
+                    println!("interpreter: {why}");
+                }
+                if report.sentences > sentences {
+                    sentences = report.sentences;
+                    println!("heard: {}\nsaid:  {}", report.heard, report.said);
+                }
                 let verdict = match s.verdict {
                     Verdict::Ok => "ok",
                     Verdict::Uneven => "uneven: the processor stalled at times",
@@ -548,13 +583,57 @@ fn run_live(args: &Args) -> Result<u8> {
     Ok(0)
 }
 
+/// Fetches the interpreter's pieces, telling how far it is.
+fn fetch_interpreter() -> Result<u8> {
+    use voice_isolator::interp::pieces;
+    let folder = pieces::folder();
+    let lacking = pieces::missing(&folder);
+    if lacking.is_empty() {
+        println!("the interpreter's pieces are in {}", folder.display());
+        return Ok(0);
+    }
+    for piece in &lacking {
+        println!(
+            "{} ({:.0} MB, {}): {}",
+            piece.name,
+            piece.bytes as f64 / 1e6,
+            piece.licence,
+            piece.url
+        );
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
+    let mut told = (String::new(), 0);
+    pieces::fetch_missing(&folder, &stop, &mut |p| {
+        let tenth = (10 * p.done / p.total.max(1)) as usize;
+        let state = format!(
+            "{}{}",
+            p.piece,
+            if p.unpacking { ", unpacking" } else { "" }
+        );
+        if (state.clone(), tenth) != told {
+            println!("{:>3}%  {state}", 100 * p.done / p.total.max(1));
+            told = (state, tenth);
+        }
+    })?;
+    println!("the interpreter's pieces are in {}", folder.display());
+    Ok(0)
+}
+
 fn run(args: Args) -> Result<u8> {
     if args.list_devices {
         list_devices();
         return Ok(0);
     }
+    if args.fetch_interpreter {
+        return fetch_interpreter();
+    }
     if args.live {
         return run_live(&args);
+    }
+    if args.live_interpret {
+        bail!("--live-interpret belongs to the live mode: add --live.");
     }
     if args.as_microphone || args.input_device.is_some() || args.output_device.is_some() {
         bail!("--input-device, --output-device and --as-microphone belong to the live mode: add --live.");

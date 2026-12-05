@@ -158,6 +158,9 @@ pub struct LiveControls {
     /// How much of what the model removes stays removed, 0 to 1, as the
     /// bits of an `f32`.
     intensity: AtomicU32,
+    /// The interpreter's switch, and what it reports: when on, what the
+    /// session sends is the translation of what is said, spoken.
+    pub interpreter: Arc<crate::interp::Board>,
 }
 
 impl Default for LiveControls {
@@ -168,6 +171,7 @@ impl Default for LiveControls {
             muted: AtomicBool::new(false),
             bypass: AtomicBool::new(false),
             intensity: AtomicU32::new(1f32.to_bits()),
+            interpreter: Arc::default(),
         }
     }
 }
@@ -1030,6 +1034,7 @@ pub fn run(
     engine.warm_up()?;
     let mut session = engine.stream()?;
     let mut removed = Removed::new(session.lead_samples());
+    let mut interpreter: Option<crate::interp::Interpreter> = None;
     let mut to_model = StreamResampler::new(in_rate, model_rate);
     let mut to_device = StreamResampler::new(model_rate, out_rate);
     // a stop requested during start-up ends here: the devices close without
@@ -1170,6 +1175,29 @@ pub fn run(
                 controls.bypass(),
                 controls.muted(),
             );
+            // the interpreter, when on, takes what would be sent and gives
+            // the translation spoken instead; it is made when turned on and
+            // dropped, with its models, when turned off
+            let mut sent = match (controls.interpreter.on(), &mut interpreter) {
+                (true, Some(interpreter)) => interpreter.exchange(sent),
+                (true, None) => {
+                    interpreter = Some(crate::interp::Interpreter::start(
+                        crate::interp::pieces::folder(),
+                        model_rate,
+                        controls.interpreter.clone(),
+                    ));
+                    sent
+                }
+                (false, Some(_)) => {
+                    interpreter = None;
+                    sent
+                }
+                (false, None) => sent,
+            };
+            // Mute silences what the interpreter is saying, too
+            if interpreter.is_some() && controls.muted() {
+                sent.fill(0.0);
+            }
             let at_device = to_device.push(&sent);
             let spent = t.elapsed();
             // the listening device follows the controls: opened when asked
