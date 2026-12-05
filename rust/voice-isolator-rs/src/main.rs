@@ -642,7 +642,13 @@ fn run(args: Args) -> Result<u8> {
                 } else {
                     message
                 };
-                println!("FAIL {} {message}", job.src)
+                // a folder typed with '/' gets its files joined with '\\'
+                let shown = if cfg!(windows) {
+                    job.src.replace('/', "\\")
+                } else {
+                    job.src.clone()
+                };
+                println!("FAIL {shown} {message}")
             }
         }
         if (i + 1) % 25 == 0 {

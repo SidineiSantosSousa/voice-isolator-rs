@@ -699,3 +699,67 @@ fn the_opus_length_is_read_from_the_opus_stream_of_a_file_with_another() {
 
     assert_eq!((sr, y.len()), (48_000, x.len()));
 }
+
+/// The pages of an Ogg file, whole.
+fn ogg_pages(file: &[u8]) -> Vec<Vec<u8>> {
+    let mut pages = vec![];
+    let mut at = 0;
+    while at < file.len() {
+        let segments = file[at + 26] as usize;
+        let body: usize = file[at + 27..at + 27 + segments]
+            .iter()
+            .map(|&s| s as usize)
+            .sum();
+        let end = at + 27 + segments + body;
+        pages.push(file[at..end].to_vec());
+        at = end;
+    }
+    pages
+}
+
+#[test]
+fn a_voice_note_of_one_page_with_another_streams_page_after_it_is_read_whole() {
+    // symphonia's reader, having looked for the end of the file, gave none of
+    // the only Opus page's packets: "no audio"; read again without seeking
+    let x = speech(48_000, 0.7);
+    let path = scratch("note-with-other-stream.ogg");
+    ogg_opus(&path, &x, 48_000, 1, true);
+    let opus = std::fs::read(&path).unwrap();
+    let other = 0x0bad_f00d_u32;
+    let mut file = ogg_page(0x02, 0, other, 0, b"\x80unknown codec");
+    file.extend_from_slice(&opus);
+    file.extend(ogg_page(0x04, 100, other, 1, b"end"));
+    std::fs::write(&path, &file).unwrap();
+
+    let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((sr, y.len()), (48_000, x.len()));
+    let (corr, lag) = best_correlation(&x, &y, 240);
+    assert!(corr > 0.85 && lag.abs() <= 24, "{corr} at {lag}");
+}
+
+#[test]
+fn an_opus_stream_whose_last_page_is_followed_by_another_streams_is_trimmed() {
+    // the other stream's pages between the Opus ones and after the last:
+    // the length is the Opus stream's last page's, wherever that page is
+    let x = speech(48_000, 1.5);
+    let path = scratch("interleaved.ogg");
+    ogg_opus(&path, &x, 48_000, 1, false);
+    let pages = ogg_pages(&std::fs::read(&path).unwrap());
+    assert!(pages.len() > 3, "{}", pages.len());
+    let other = 0x0bad_f00d_u32;
+    let mut file = ogg_page(0x02, 0, other, 0, b"\x80unknown codec");
+    let last = pages.len() - 1;
+    for (i, page) in pages.iter().enumerate() {
+        if i == last {
+            file.extend(ogg_page(0, 10, other, 1, b"middle"));
+        }
+        file.extend_from_slice(page);
+    }
+    file.extend(ogg_page(0x04, 11, other, 2, b"end"));
+    std::fs::write(&path, &file).unwrap();
+
+    let (y, sr) = load_audio(path.to_str().unwrap()).unwrap();
+
+    assert_eq!((sr, y.len()), (48_000, x.len()));
+}

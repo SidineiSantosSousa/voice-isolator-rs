@@ -10,8 +10,12 @@
 //!   lower case (`fl32`); Apple and libsndfile write `FL32`. The four bytes
 //!   are shown to it in lower case (`aifc_float_patch`).
 //! - **Ogg Opus**: in a stream of one page its reader gets the start delay
-//!   wrong and keeps the last packet's padding: the samples are cut to the
-//!   last granule position less the pre-skip (`ogg_opus_length`).
+//!   wrong and keeps the last packet's padding, and so it does when another
+//!   stream's page ends the file: the samples are cut to the last granule
+//!   position less the pre-skip (`ogg_opus_length`). And when another
+//!   stream's page follows the only page of an Opus stream, its reader,
+//!   having looked for the end of the file, never gives that page's
+//!   packets: such a file is read again without seeking (`audio.rs`).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -205,24 +209,104 @@ pub fn aifc_float_patch(file: &mut File) -> Option<(u64, [u8; 4])> {
     None
 }
 
+/// Whether a file is an Ogg file.
+pub fn is_ogg(file: &mut File) -> bool {
+    let mut magic = [0u8; 4];
+    read_exact_at(file, 0, &mut magic).is_some() && &magic == b"OggS"
+}
+
+/// The byte ranges of an Ogg file's pages that belong to its audio streams
+/// (Opus, Vorbis, FLAC, Speex), adjacent ones joined; `None` if it is not an
+/// Ogg file or has no other stream's page to leave out. The walk stops at
+/// the first thing that is not a page (a file cut short).
+pub fn ogg_audio_pages(file: &mut File) -> Option<Vec<(u64, u64)>> {
+    if !is_ogg(file) {
+        return None;
+    }
+    let len = file.metadata().ok()?.len();
+    let mut audio = vec![];
+    let mut ranges: Vec<(u64, u64)> = vec![];
+    let mut left_out = false;
+    let mut at = 0u64;
+    while at + 27 <= len {
+        let mut header = [0u8; 27];
+        read_exact_at(file, at, &mut header)?;
+        if &header[..4] != b"OggS" {
+            break;
+        }
+        let serial = u32::from_le_bytes(header[14..18].try_into().ok()?);
+        let mut table = vec![0u8; header[26] as usize];
+        if read_exact_at(file, at + 27, &mut table).is_none() {
+            break;
+        }
+        let body_at = at + 27 + table.len() as u64;
+        let size = 27 + table.len() as u64 + table.iter().map(|&s| s as u64).sum::<u64>();
+        if header[5] & 0x02 != 0 {
+            // a stream's first page: its first packet says what it is
+            let mut start = [0u8; 8];
+            let n = (size - 27 - table.len() as u64).min(8) as usize;
+            if read_exact_at(file, body_at, &mut start[..n]).is_some() {
+                let kind = &start[..n];
+                if kind.starts_with(b"OpusHead")
+                    || kind.starts_with(b"\x01vorbis")
+                    || kind.starts_with(b"\x7fFLAC")
+                    || kind.starts_with(b"Speex")
+                {
+                    audio.push(serial);
+                }
+            }
+        }
+        if audio.contains(&serial) {
+            match ranges.last_mut() {
+                Some(last) if last.0 + last.1 == at => last.1 += size,
+                _ => ranges.push((at, size)),
+            }
+        } else {
+            left_out = true;
+        }
+        at += size;
+    }
+    (left_out && !ranges.is_empty()).then_some(ranges)
+}
+
+/// The CRC of an Ogg page: CRC-32, polynomial 0x04c11db7, not reflected,
+/// over the page with its CRC field as zeros.
+fn ogg_crc(page: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for (i, &b) in page.iter().enumerate() {
+        let b = if (22..26).contains(&i) { 0 } else { b };
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// How far back from the end of a file the last page of a stream is looked
+/// for: other streams' pages (a video's) may come after it.
+const OGG_TAIL: u64 = 8 << 20;
+
 /// An Ogg Opus stream's length in samples at 48 kHz, as its last page
 /// says: the granule position less the header's pre-skip. `serial` is the
 /// stream's (symphonia's track id): an Ogg file may hold other streams, a
-/// video's among them, whose granule positions count otherwise. `None` if
-/// the file does not end on a whole page of that stream.
+/// video's among them, whose granule positions count otherwise, and whose
+/// pages may follow the stream's last one. The page is the last whole one of
+/// the stream in the file's last 8 MB, its CRC checked. `None` if there is
+/// none.
 pub fn ogg_opus_length(file: &mut File, serial: u32, pre_skip: u64) -> Option<u64> {
-    let len = file.metadata().ok()?.len();
-    let mut first = [0u8; 27];
-    read_exact_at(file, 0, &mut first)?;
-    if &first[..4] != b"OggS" {
+    if !is_ogg(file) {
         return None;
     }
+    let len = file.metadata().ok()?.len();
     let serial = serial.to_le_bytes();
-    // a page is at most 27 + 255 + 255 * 255 bytes
-    let tail_len = len.min(27 + 255 + 255 * 255);
+    let tail_len = len.min(OGG_TAIL);
     let mut tail = vec![0u8; tail_len as usize];
     read_exact_at(file, len - tail_len, &mut tail)?;
-    // the last page: the one that ends exactly where the file does
     for start in (0..tail.len().saturating_sub(26)).rev() {
         let page = &tail[start..];
         if &page[..4] != b"OggS" || page[4] != 0 || page[14..18] != serial {
@@ -232,12 +316,18 @@ pub fn ogg_opus_length(file: &mut File, serial: u32, pre_skip: u64) -> Option<u6
         let Some(table) = page.get(27..27 + segments) else {
             continue;
         };
-        let body: usize = table.iter().map(|&s| s as usize).sum();
-        if 27 + segments + body != page.len() {
+        let size = 27 + segments + table.iter().map(|&s| s as usize).sum::<usize>();
+        let Some(page) = page.get(..size) else {
+            continue;
+        };
+        if ogg_crc(page) != u32::from_le_bytes(page[22..26].try_into().ok()?) {
             continue;
         }
         let granule = i64::from_le_bytes(page[6..14].try_into().ok()?);
-        return (granule >= 0).then(|| (granule as u64).saturating_sub(pre_skip));
+        // -1: no packet ends on this page; an earlier one says
+        if granule >= 0 {
+            return Some((granule as u64).saturating_sub(pre_skip));
+        }
     }
     None
 }
@@ -245,6 +335,23 @@ pub fn ogg_opus_length(file: &mut File, serial: u32, pre_skip: u64) -> Option<u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ogg_page_crc_is_the_one_of_the_format() {
+        // the first page of an Ogg Opus file that libsndfile reads (libogg
+        // checks the CRC): OpusHead, serial 0x664b6e53, CRC 0xe3c32c86
+        let mut page = b"OggS\x00\x02".to_vec();
+        page.extend_from_slice(&0i64.to_le_bytes());
+        page.extend_from_slice(&0x664b_6e53u32.to_le_bytes());
+        page.extend_from_slice(&0u32.to_le_bytes());
+        page.extend_from_slice(&0xe3c3_2c86u32.to_le_bytes());
+        page.push(1);
+        page.push(19);
+        page.extend_from_slice(b"OpusHead\x01\x01\x38\x01\x80\xbb\x00\x00\x00\x00\x00");
+        assert_eq!(page.len(), 47);
+
+        assert_eq!(ogg_crc(&page), 0xe3c3_2c86);
+    }
 
     #[test]
     fn a_varint_is_read_seven_bits_at_a_time() {

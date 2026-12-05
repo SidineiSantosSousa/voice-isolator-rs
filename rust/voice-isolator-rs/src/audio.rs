@@ -97,39 +97,88 @@ fn mix_into(interleaved: &[f32], channels: usize, mono: &mut Vec<f32>) {
     );
 }
 
+/// A piece of what symphonia is shown: bytes of its own, or a range of the
+/// file.
+enum Part {
+    Bytes(Vec<u8>),
+    File { at: u64, len: u64 },
+}
+
+impl Part {
+    fn len(&self) -> u64 {
+        match self {
+            Part::Bytes(b) => b.len() as u64,
+            Part::File { len, .. } => *len,
+        }
+    }
+}
+
 /// A file as symphonia reads it, counting how far into it the reader has
-/// gone, for progress. It may be shown rebuilt: `head` first, then the
-/// file's bytes from `body_at` (a CAF file's chunks, `audio_fixes::Caf`),
-/// with four bytes read as others (`patch`, an AIFF-C compression type).
+/// gone, for progress. It may be shown rebuilt from `parts`: a CAF file's
+/// chunks before its audio (`audio_fixes::Caf`), or the pages of an Ogg
+/// file's audio streams alone (`audio_fixes::ogg_audio_pages`); and four
+/// bytes may be read as others (`patch`, an AIFF-C compression type).
 struct Counted {
     file: File,
     at: Arc<AtomicU64>,
-    /// The length shown, `head` included.
-    len: u64,
-    head: Vec<u8>,
-    body_at: u64,
+    parts: Vec<Part>,
+    /// Where each part starts in what is shown, and its length, last.
+    starts: Vec<u64>,
     patch: Option<(u64, [u8; 4])>,
     pos: u64,
 }
 
+impl Counted {
+    fn new(
+        file: File,
+        at: Arc<AtomicU64>,
+        parts: Vec<Part>,
+        patch: Option<(u64, [u8; 4])>,
+    ) -> Self {
+        let mut starts = vec![0u64];
+        for part in &parts {
+            starts.push(starts.last().unwrap() + part.len());
+        }
+        Counted {
+            file,
+            at,
+            parts,
+            starts,
+            patch,
+            pos: 0,
+        }
+    }
+
+    /// The length shown.
+    fn len(&self) -> u64 {
+        *self.starts.last().unwrap()
+    }
+}
+
 impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let left = self.len.saturating_sub(self.pos);
+        if self.pos >= self.len() || buf.is_empty() {
+            return Ok(0);
+        }
+        // the part `pos` is in (empty parts are passed over)
+        let i = self.starts.partition_point(|&s| s <= self.pos) - 1;
+        let offset = self.pos - self.starts[i];
+        let left = self.starts[i + 1] - self.pos;
         let want = buf.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-        let head = self.head.len() as u64;
-        let n = if self.pos < head {
-            let from = self.pos as usize;
-            let n = want.min(self.head.len() - from);
-            buf[..n].copy_from_slice(&self.head[from..from + n]);
-            n
-        } else {
-            self.file
-                .seek(SeekFrom::Start(self.body_at + self.pos - head))?;
-            self.file.read(&mut buf[..want])?
+        let n = match &self.parts[i] {
+            Part::Bytes(bytes) => {
+                let from = offset as usize;
+                buf[..want].copy_from_slice(&bytes[from..from + want]);
+                want
+            }
+            Part::File { at, .. } => {
+                self.file.seek(SeekFrom::Start(at + offset))?;
+                self.file.read(&mut buf[..want])?
+            }
         };
         if let Some((at, bytes)) = self.patch {
-            for (i, b) in bytes.iter().enumerate() {
-                let at = at + i as u64;
+            for (k, b) in bytes.iter().enumerate() {
+                let at = at + k as u64;
                 if at >= self.pos && at < self.pos + n as u64 {
                     buf[(at - self.pos) as usize] = *b;
                 }
@@ -145,7 +194,7 @@ impl Seek for Counted {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         let to = match pos {
             SeekFrom::Start(n) => Some(n),
-            SeekFrom::End(d) => self.len.checked_add_signed(d),
+            SeekFrom::End(d) => self.len().checked_add_signed(d),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
         }
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before 0"))?;
@@ -161,7 +210,7 @@ impl MediaSource for Counted {
     }
 
     fn byte_len(&self) -> Option<u64> {
-        Some(self.len)
+        Some(self.len())
     }
 }
 
@@ -287,29 +336,58 @@ fn load_symphonia(
     path: &str,
     observe: &mut dyn FnMut(f64) -> bool,
 ) -> Result<Option<(Vec<f32>, usize)>> {
+    let read = decode_symphonia(path, observe, None)?;
+    // symphonia's Ogg reader, looking at the first page of each stream, can
+    // be left on another stream's page and never give the packets of an
+    // Opus stream's only page (a short voice note beside a video): such a
+    // file is read again with its audio streams' pages alone
+    if matches!(&read, Some((mono, _)) if mono.is_empty()) {
+        if let Some(pages) = File::open(path)
+            .ok()
+            .and_then(|mut f| fixes::ogg_audio_pages(&mut f))
+        {
+            return decode_symphonia(path, observe, Some(pages));
+        }
+    }
+    Ok(read)
+}
+
+/// Decodes a file, or only these byte ranges of it (`ogg_pages`).
+fn decode_symphonia(
+    path: &str,
+    observe: &mut dyn FnMut(f64) -> bool,
+    ogg_pages: Option<Vec<(u64, u64)>>,
+) -> Result<Option<(Vec<f32>, usize)>> {
     let mut file = File::open(path).with_context(|| format!("opening {path}"))?;
-    let mut len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let at = Arc::new(AtomicU64::new(0));
     let caf = fixes::read_caf(&mut file);
     let patch = fixes::aifc_float_patch(&mut file);
-    let (head, body_at) = match &caf {
-        Some(c) => {
-            len = c.head.len() as u64 + c.data_len;
-            (c.head.clone(), c.data_at)
-        }
-        None => (vec![], 0),
+    let parts = match (&caf, ogg_pages) {
+        (Some(c), _) => vec![
+            Part::Bytes(c.head.clone()),
+            Part::File {
+                at: c.data_at,
+                len: c.data_len,
+            },
+        ],
+        (None, Some(pages)) => pages
+            .into_iter()
+            .map(|(at, len)| Part::File { at, len })
+            .collect(),
+        (None, None) => vec![Part::File {
+            at: 0,
+            len: file_len,
+        }],
     };
-    let source = Counted {
-        file: file
-            .try_clone()
+    let source = Counted::new(
+        file.try_clone()
             .with_context(|| format!("opening {path}"))?,
-        at: at.clone(),
-        len,
-        head,
-        body_at,
+        at.clone(),
+        parts,
         patch,
-        pos: 0,
-    };
+    );
+    let len = source.len();
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {

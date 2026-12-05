@@ -43,6 +43,8 @@ Como usar
   ruido). Le mp4, mov, mkv, webm, m4a, mp3, ogg e opus (audios do
   WhatsApp), wav, flac, aac e aiff. O resultado e <arquivo>_clean.wav, ao lado
   do original ou na pasta escolhida; nada e sobrescrito.
+  "Uso da GPU" escolhe o ritmo: Mais rapido, Equilibrado (cerca de metade
+  da GPU) ou Economico (cerca de um quarto), com o mesmo resultado.
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz

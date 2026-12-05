@@ -3,13 +3,15 @@
 //! progress. The work itself is `files.rs`'s.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 use eframe::egui::{self, Color32, RichText};
 use voice_isolator::engine::EngineKind;
 
 use super::dialog;
-use super::files::{Job, JobState, Place, Report, Request, Worker};
+use super::files::{Job, JobState, Pace, Place, Report, Request, Worker};
 use super::naming;
 use super::{model_name, Gui, Page, GREEN, RED, YELLOW};
 
@@ -39,6 +41,10 @@ pub struct FileQueue {
     pub engine: EngineKind,
     /// Write the background (what was removed) too.
     pub background: bool,
+    /// How hard the model works the processor ("GPU use").
+    pub pace: Pace,
+    /// `pace`, as the thread reads it at each step of a file.
+    pace_now: Arc<AtomicU8>,
     /// Where the results go; `None` is beside each file.
     pub folder: Option<PathBuf>,
     pub model: ModelState,
@@ -68,6 +74,8 @@ impl FileQueue {
             processor,
             engine: EngineKind::VoiceIsolator,
             background: false,
+            pace: Pace::default(),
+            pace_now: Arc::new(AtomicU8::new(0)),
             folder: None,
             model: ModelState::NotLoaded,
             picking: None,
@@ -218,13 +226,32 @@ impl FileQueue {
                 background: self.background,
                 processor: self.processor.clone(),
                 model: self.engine,
+                pace: self.pace_now.clone(),
             };
+            self.pace_now.store(self.pace as u8, Ordering::Relaxed);
             self.jobs[index].state = JobState::Reading(0.0);
             self.worker
                 .get_or_insert_with(|| Worker::start(wake))
                 .send(request);
         }
     }
+}
+
+/// `path` as it fits, by `fits`: whole, or its last parts after "…"
+/// (`…\Recordings\Clean`), or its last part alone.
+pub fn tail_that_fits(path: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(path) {
+        return path.to_string();
+    }
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    for from in 1..parts.len() {
+        let tail = format!("…{sep}{}", parts[from..].join(&sep.to_string()));
+        if fits(&tail) || from == parts.len() - 1 {
+            return tail;
+        }
+    }
+    path.to_string()
 }
 
 /// Why a file failed, as the list says it: in the page's language, and
@@ -477,6 +504,17 @@ impl Gui {
     /// Names the window's fonts cannot draw (Japanese, Chinese, Korean)
     /// get a Windows font, the first time one appears: in the queue, or
     /// among what a drop refused.
+    /// "on" a GPU as the Processor list names it ("na GPU 0 - AMD Radeon RX
+    /// 7900 XT"), from its spec or its description ("rocm:0 (AMD Radeon RX
+    /// 7900 XT)"); with the description when the list does not have it.
+    fn on_gpu(&self, gpu: &str) -> String {
+        let spec = gpu.split(' ').next().unwrap_or(gpu);
+        match self.processors.iter().find(|p| p.0 == spec) {
+            Some((_, label)) => format!("{} {label}", self.tr("na", "on")),
+            None => format!("{} {gpu}", self.tr("na GPU", "on the GPU")),
+        }
+    }
+
     pub(super) fn cover_names(&mut self, ctx: &egui::Context) {
         let next = self.files.jobs.iter().map(|j| j.id + 1).max().unwrap_or(0);
         let fresh: Vec<String> = self
@@ -650,6 +688,54 @@ impl Gui {
                 });
                 ui.end_row();
 
+                let on_gpu = self.files.processor != "cpu";
+                ui.label(if on_gpu {
+                    self.tr("Uso da GPU", "GPU use")
+                } else {
+                    self.tr("Uso da CPU", "CPU use")
+                });
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        for choice in Pace::ALL {
+                            let label = match choice {
+                                Pace::Fastest => self.tr("Mais rápido", "Fastest"),
+                                Pace::Balanced => self.tr("Equilibrado", "Balanced"),
+                                Pace::Economy => self.tr("Econômico", "Economy"),
+                            };
+                            ui.selectable_value(&mut self.files.pace, choice, label);
+                        }
+                    });
+                    let unit = if on_gpu { "GPU" } else { "CPU" };
+                    ui.small(match self.files.pace {
+                        Pace::Fastest => format!(
+                            "{} {unit} {}",
+                            self.tr("toda a", "the whole"),
+                            self.tr("enquanto isola: termina antes", "while isolating: done soonest")
+                        ),
+                        Pace::Balanced => format!(
+                            "{} {unit}{}",
+                            self.tr("cerca de metade da", "about half the"),
+                            self.tr(
+                                ": leva umas duas vezes mais",
+                                ": takes about twice as long"
+                            )
+                        ),
+                        Pace::Economy => format!(
+                            "{} {unit}{}",
+                            self.tr("cerca de um quarto da", "about a quarter of the"),
+                            self.tr(
+                                ": leva umas quatro vezes mais",
+                                ": takes about four times as long"
+                            )
+                        ),
+                    });
+                });
+                // a change applies to the file being isolated, at its next step
+                self.files
+                    .pace_now
+                    .store(self.files.pace as u8, Ordering::Relaxed);
+                ui.end_row();
+
                 ui.label(self.tr("Salvar em", "Save to"));
                 ui.horizontal_wrapped(|ui| {
                     // a long folder is cut short (whole on hover) and the
@@ -663,9 +749,19 @@ impl Gui {
                     };
                     // room left for the buttons beside it when it is short
                     let room = (ui.available_width() - 240.0).max(120.0);
+                    // a long folder keeps its end, which tells folders apart
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let short = tail_that_fits(&shown, |text| {
+                        ui.fonts(|f| {
+                            f.layout_no_wrap(text.to_string(), font.clone(), egui::Color32::WHITE)
+                                .size()
+                                .x
+                                <= room
+                        })
+                    });
                     ui.scope(|ui| {
                         ui.set_max_width(room);
-                        ui.add(egui::Label::new(&shown).truncate())
+                        ui.add(egui::Label::new(&short).truncate())
                             .on_hover_text(&shown);
                     });
                     let label = self.tr("Escolher pasta…", "Choose folder…");
@@ -723,7 +819,7 @@ impl Gui {
                 let place = if spec == "cpu" {
                     self.tr("na CPU", "on the CPU").to_string()
                 } else {
-                    format!("{} {spec}", self.tr("na GPU", "on the GPU"))
+                    self.on_gpu(spec)
                 };
                 ui.small(format!(
                     "{} {} {place}…",
@@ -737,7 +833,7 @@ impl Gui {
                         .tr("na CPU (uma thread)", "on the CPU (one thread)")
                         .to_string(),
                     Place::Cpu(n) => format!("{} ({n} threads)", self.tr("na CPU", "on the CPU")),
-                    Place::Gpu(gpu) => format!("{} {gpu}", self.tr("na GPU", "on the GPU")),
+                    Place::Gpu(gpu) => self.on_gpu(gpu),
                 };
                 ui.small(format!(
                     "{}: {} {place}",
@@ -895,7 +991,7 @@ impl Gui {
 
 #[cfg(test)]
 mod tests {
-    use super::explain;
+    use super::{explain, tail_that_fits};
 
     #[test]
     fn a_failure_is_told_in_the_page_language_without_the_decoder_words() {
@@ -926,5 +1022,19 @@ mod tests {
         );
         // what it does not know stays as it is
         assert_eq!(explain("something else", true), "something else");
+    }
+
+    #[test]
+    fn a_long_folder_keeps_its_end() {
+        let fits = |n: usize| move |t: &str| t.chars().count() <= n;
+        let path = r"C:\Users\Me\AppData\Local\Temp\出力フォルダ\処理済み";
+
+        assert_eq!(tail_that_fits(path, fits(100)), path);
+        assert_eq!(tail_that_fits(path, fits(16)), r"…\出力フォルダ\処理済み");
+        assert_eq!(tail_that_fits(path, fits(3)), r"…\処理済み");
+        assert_eq!(
+            tail_that_fits("C:/Users/Me/Videos/clean", fits(16)),
+            "…/Videos/clean"
+        );
     }
 }

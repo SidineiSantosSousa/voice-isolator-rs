@@ -670,3 +670,31 @@ Checks: `tests/media.rs` builds an ALAC CAF as libsndfile writes it (with primin
 with `FL32`, an Ogg whose first and last pages belong to another stream than the Opus one, and holds the
 voice note of one page to its exact length; each fails without its fix. A unit test keeps the
 self-check's language out of the settings file.
+
+**More from a second test of the installed program.** Every output was right again (the formats above
+included), and these were found and fixed:
+- An Ogg file with another stream beside the Opus one (a video's): a voice note of one page followed by
+  the other stream's page read as "no audio" (symphonia's reader, looking at the first page of each
+  stream, is left on the other stream's page and never gives the Opus page's packets: such a file is read
+  again with its audio streams' pages alone, `audio_fixes::ogg_audio_pages`); and when the other stream's
+  page ended the file, the 648 samples of padding stayed (the length is now read from the Opus stream's
+  last page wherever it is, its CRC checked, in the last 8 MB).
+- **Save to** kept the start of a long folder (`C:/Users/…`), the same for every folder: it now keeps its
+  end (`…/Recordings/Clean`).
+- The loaded model's GPU is named as the **Processor** list names it ("GPU 0 - AMD Radeon RX 7900 XT"),
+  not by its spec.
+- The fonts for Japanese, Chinese and Korean are the light ones (Microsoft YaHei Light, Malgun Gothic
+  Semilight), as the window's own letters are.
+- A FAIL line of the command line uses one kind of path separator.
+- The README now says HE-AAC comes out at half its rate.
+
+**GPU use on the Files page.** Asked for after the test: the live session's **GPU use** sets the size of
+its chunks and its look-ahead, which mean nothing for a file already recorded, so the page has its own:
+**Fastest**, **Balanced**, **Economy** (`files::Pace`). The model rests between two steps (a window of
+the offline model, a second of audio for the light ones) for as long as the step took (Balanced) or three
+times as long (Economy): about half and a quarter of the processor, for a computer that stays light while
+a long file is isolated. The result is the same bit for bit (checked on sample_14 at each pace: the
+isolation's own time went from about 1 s to about 1.7 s and 4.7 s on the RX 7900 XT). The choice is read
+at each step, so a change applies to the file being isolated; it is saved as `files_gpu_use`. Checks: the
+settings round trip; the Ogg layouts above in `tests/media.rs` (each fails without its fix); the folder
+shortening by a unit test.

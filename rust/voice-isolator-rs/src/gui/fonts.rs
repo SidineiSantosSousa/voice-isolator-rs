@@ -29,11 +29,12 @@ impl Script {
             // YaHei first: drawn beside the window's letters, it has their
             // size and baseline, as Malgun Gothic has; Yu Gothic's characters
             // come out smaller and higher, a line of two fonts uneven
+            // (and light weights first: the window's own letters are light)
             Script::Cjk => &[
-                &[("msyh.ttc", 0)],
-                &[("YuGothR.ttc", 0), ("msgothic.ttc", 0)],
+                &[("msyhl.ttc", 0), ("msyh.ttc", 0)],
+                &[("YuGothL.ttc", 0), ("YuGothR.ttc", 0), ("msgothic.ttc", 0)],
             ],
-            Script::Hangul => &[&[("malgun.ttf", 0)]],
+            Script::Hangul => &[&[("malgunsl.ttf", 0), ("malgun.ttf", 0)]],
         }
     }
 

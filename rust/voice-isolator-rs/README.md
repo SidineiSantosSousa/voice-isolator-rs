@@ -120,7 +120,7 @@ model (the default, the one made for recordings), or a light noise suppressor. A
 meanwhile.
 
 <p align="center">
-  <img src="docs/gui/files-en.png" alt="The Files page: a place to drop files, the model, the processor, where to save, and a queue with one file done, one at 62 %, two waiting" width="49%">
+  <img src="docs/gui/files-en.png" alt="The Files page: a place to drop files, the model, the processor, how hard to work it, where to save, and a queue with one file done, one at 62 %, two waiting" width="49%">
 </p>
 
 <details>
@@ -135,6 +135,7 @@ meanwhile.
 | **Drag audio or video files here** / **Choose files…** | Adds files to the queue: dropped on any page, or picked in the system's dialog. A dropped folder gives the audio and video files directly in it, not those of its subfolders, and not the results of an earlier run. |
 | **Model** | **Voice Isolator** (the default): the best result, and the only one that separates a voice from music; a minute of audio takes a few seconds on an RX 7900 XT, about two minutes on the CPU. **DTLN** and **DeepFilterNet3**: light noise suppressors, run over the file as a stream, an hour of audio in a few minutes on the CPU; they take noise away but leave music and other voices. DTLN works at 16 kHz, so its voice has nothing above 8 kHz; DeepFilterNet3 keeps 48 kHz. The live session's model is a choice of its own. |
 | **Processor** | Where the model runs: the CPU or a GPU. |
+| **GPU use** (**CPU use** on the CPU) | How hard the model works it: **Fastest** (the default), **Balanced** (about half: the file takes about twice as long) or **Economy** (about a quarter: about four times as long), for a computer that stays light while a long file is isolated. The model rests between its steps for as long as a step took, or three times as long; the result is the same, bit for bit. A change applies to the file being isolated. |
 | **Save to** | Beside each file (the default), or in a folder chosen once. |
 | **Also save the background** | Writes what was removed too. The voice plus the background is the input, sample for sample. |
 | The queue | Each file: waiting, reading (with how far), isolating (with how far, and the length of the audio), done (with **Play** and **Show in folder**), the error it ended with, or cancelled. **Cancel** stops the file being worked on (at the end of the window of the model it is in, at most a few seconds) and takes the waiting ones off; **Clear finished** empties the list of the rest. |
@@ -151,8 +152,9 @@ are averaged. Names in Japanese, Chinese or Korean show in the list with a font 
 file failed is given in the window's language. What it does not read, and says
 so in the list: AAC in CAF, WMA, AC-3, E-AC-3 and DTS (the 5.1 sound of most films), AAC of more than two channels, and
 a QuickTime `.mov` old enough to have no `ftyp` box. A file cut short (a recording stopped by a crash, a
-partial download) gives the audio it holds, up to the cut, when it is Matroska, WebM, MP4 or MP3. HE-AAC is decoded without its high band, so the voice
-comes out band-limited to about 11 kHz. A WAV file holds at most about 6 hours of float audio at 48 kHz;
+partial download) gives the audio it holds, up to the cut, when it is Matroska, WebM, MP4 or MP3. HE-AAC is decoded without its high band, at half its
+rate: the voice comes out band-limited to about 11 kHz, in a WAV at that half rate (22.05 kHz for a 44.1 kHz
+file). A WAV file holds at most about 6 hours of float audio at 48 kHz;
 longer files are refused.
 
 ### Options page

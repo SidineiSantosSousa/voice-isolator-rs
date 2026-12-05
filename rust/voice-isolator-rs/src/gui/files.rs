@@ -19,7 +19,7 @@
 //! name is then taken.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,6 +84,50 @@ pub struct Job {
     pub state: JobState,
 }
 
+/// How hard the model works the processor ("GPU use" on the page). A file
+/// is isolated in steps (a window of the model, a second of audio for the
+/// light ones); between two, the thread rests for as long as the step took,
+/// times `rest`. The result is the same, bit for bit: only the time differs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pace {
+    /// No rest: done soonest.
+    #[default]
+    Fastest,
+    /// A rest as long as the step: about half the processor.
+    Balanced,
+    /// A rest three times the step: about a quarter.
+    Economy,
+}
+
+impl Pace {
+    pub const ALL: [Pace; 3] = [Pace::Fastest, Pace::Balanced, Pace::Economy];
+
+    /// The rest after a step, as a multiple of the step's time.
+    pub fn rest(self) -> u32 {
+        match self {
+            Pace::Fastest => 0,
+            Pace::Balanced => 1,
+            Pace::Economy => 3,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Pace::Fastest => "fastest",
+            Pace::Balanced => "balanced",
+            Pace::Economy => "economy",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Pace> {
+        Pace::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    fn from_u8(v: u8) -> Pace {
+        Pace::ALL.get(v as usize).copied().unwrap_or_default()
+    }
+}
+
 /// What a job asks of the thread.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -97,6 +141,9 @@ pub struct Request {
     pub processor: String,
     /// The model to isolate with.
     pub model: EngineKind,
+    /// The page's pace (`Pace as u8`), read at each step: a change applies
+    /// to the file being isolated.
+    pub pace: Arc<AtomicU8>,
 }
 
 /// A model the thread holds, with what it was loaded for.
@@ -331,11 +378,21 @@ fn process(
         JobState::Isolating { done: 0.0, seconds },
     ));
     let mut last = 0.0;
+    let mut step_began = Instant::now();
     let mut observe = |done: f64| {
         if done - last >= 0.01 || done >= 1.0 {
             last = done;
             tell(Report::State(id, JobState::Isolating { done, seconds }));
         }
+        // the rest the pace asks for, cut short by a stop
+        let rest = Pace::from_u8(request.pace.load(Ordering::Relaxed)).rest();
+        if rest > 0 && done < 1.0 {
+            let until = Instant::now() + step_began.elapsed() * rest;
+            while !stopped() && Instant::now() < until {
+                std::thread::sleep((until - Instant::now()).min(Duration::from_millis(50)));
+            }
+        }
+        step_began = Instant::now();
         !stopped()
     };
     let voice = match model {

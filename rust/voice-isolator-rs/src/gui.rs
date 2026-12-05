@@ -571,6 +571,11 @@ impl Gui {
                 "language" => self.portuguese = value == "pt",
                 "files_processor" if !value.is_empty() => self.files.processor = value.to_string(),
                 "files_background" => self.files.background = value == "1",
+                "files_gpu_use" => {
+                    if let Some(pace) = files::Pace::parse(value) {
+                        self.files.pace = pace;
+                    }
+                }
                 "files_model" => {
                     if let Some(kind) = EngineKind::parse(value) {
                         self.files.engine = kind;
@@ -618,10 +623,11 @@ impl Gui {
                 .map_or(String::new(), |p| p.display().to_string())
         };
         text.push_str(&format!(
-            "files_model={}\nfiles_processor={}\nfiles_background={}\nfiles_folder={}\nfiles_last_dir={}\n",
+            "files_model={}\nfiles_processor={}\nfiles_background={}\nfiles_gpu_use={}\nfiles_folder={}\nfiles_last_dir={}\n",
             self.files.engine.name(),
             self.files.processor,
             u8::from(self.files.background),
+            self.files.pace.name(),
             path_text(&self.files.folder),
             path_text(&self.files.last_dir),
         ));
@@ -2247,7 +2253,7 @@ fn main() -> eframe::Result {
         .with_icon(Arc::new(picture))
         // a picture of the documentation shows the whole page
         .with_inner_size(if posed {
-            [560.0, 600.0]
+            [560.0, 650.0]
         } else {
             [540.0, 540.0]
         })
@@ -2901,12 +2907,18 @@ mod tests {
         a.listen_volume = 0.35;
         a.options.close_to_tray = false;
         a.options.minimize_to_tray = true;
+        a.files.pace = files::Pace::Balanced;
         let mut b = gui();
         b.read_settings(&a.settings_text());
 
         assert_eq!(
-            (b.engine, b.gpu_use, b.portuguese),
-            (EngineKind::DeepFilterNet, GpuUse::Economy, false)
+            (b.engine, b.gpu_use, b.portuguese, b.files.pace),
+            (
+                EngineKind::DeepFilterNet,
+                GpuUse::Economy,
+                false,
+                files::Pace::Balanced
+            )
         );
         // a listening device that is away now is still the choice
         assert!(b.listen && b.listen_device == "Fone (sem fio)" && b.listen_volume == 0.35);
