@@ -1178,6 +1178,14 @@ pub fn run(
             // the interpreter, when on, takes what would be sent and gives
             // the translation spoken instead; it is made when turned on and
             // dropped, with its models, when turned off
+            // asked for another language: it is made again, with that
+            // language's models
+            if interpreter
+                .as_ref()
+                .is_some_and(|i| i.to() != controls.interpreter.to())
+            {
+                interpreter = None;
+            }
             let mut sent = match (controls.interpreter.on(), &mut interpreter) {
                 (true, Some(interpreter)) => interpreter.exchange(sent),
                 (true, None) => {

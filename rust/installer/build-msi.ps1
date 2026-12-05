@@ -1,6 +1,6 @@
 # Builds a standalone installer (.msi) of the Rust Voice Isolator.
 #
-#   powershell -ExecutionPolicy Bypass -File build-msi.ps1 [-Version 1.4.0] [-Out <file.msi>]
+#   powershell -ExecutionPolicy Bypass -File build-msi.ps1 [-Version 1.5.0] [-Out <file.msi>]
 #
 # It needs nothing but Windows itself: the package is written through the
 # Windows Installer automation interface and its cabinets by makecab.exe.
@@ -28,7 +28,7 @@
 # (the Unregister action).
 
 param(
-    [string]$Version = "1.4.0",
+    [string]$Version = "1.5.0",
     [string]$Target = (Join-Path $env:USERPROFILE ".cache\vi-rs-target\release"),
     [string]$Rocm = "C:\Program Files\AMD\ROCm\7.2",
     [string]$Work = (Join-Path $env:USERPROFILE ".cache\vi-msi"),

@@ -815,3 +815,64 @@ exchange before the models are ready, and the window (the switch reaches the ses
 pieces there, never in a self-check, and is saved). `tests/interp.rs` runs the whole chain on real
 pieces and a recording when both are given (`VOICE_ISOLATOR_INTERPRETER`, `…_WAV`), and is skipped, saying
 so, otherwise: no test downloads 681 MB.
+
+## ADR-026: The interpreter speaks Japanese too, the commas come back, and version 1.5.0
+Status: accepted (2026-12-05)
+Context: with the interpreter of ADR-025 installed, the user asked for Japanese. Asked what that meant,
+they chose Japanese as a language to speak (Portuguese in, Japanese out), the FuguMT translator, and
+allowed the two downloads it takes (264 MB).
+Decision:
+- **Through English.** There is no small Portuguese-to-Japanese model of good quality; there is a good
+  English-to-Japanese one. The English the interpreter already writes is given to a second translator,
+  FuguMT en-ja (a Marian model like the first, run by the same code: `Translator::load` on another
+  folder). The other candidate, M2M100 418M, translates directly but is four times the download (640 MB),
+  slower on the CPU and needs another tokenizer.
+- **A preset voice.** Pocket TTS, which takes the person's voice, speaks English only. Japanese is spoken
+  by Supertonic 3 (31 languages, ten voices of its own), through the same sherpa-onnx library
+  (`Voice::supertonic`; the language goes in the generation's `extra`, `{"lang": "ja"}`). The window
+  offers the ten voices as "Feminina 1 to 5" and "Masculina 1 to 5": the package numbers them 0 to 9
+  without saying which is which, and their pitch on one sentence (`interp_probe ... ja voices`) is 199 to
+  269 Hz for the first five and 93 to 156 Hz for the last five. The default is the seventh, the one of the
+  library's example.
+- **A language is a setting of the interpreter** (`interp::Language`, on the board the window and the
+  session share), not another interpreter: the session makes the interpreter again when the language
+  changes, with that language's models. The voice's number is read at each sentence.
+- **Pieces by language** (`pieces::Need`). The library, the sentence detector, the recognizer and the
+  first translator are for every language; Pocket TTS is English's, FuguMT and Supertonic are Japanese's.
+  The window asks for, and fetches, what the chosen language lacks: 681 MB for English, 851 MB for
+  Japanese alone, 264 MB for Japanese when English is there.
+- **Where the Japanese translator comes from.** The author (staka) publishes it for PyTorch. The ONNX
+  files are another user's conversion (Kadonox/fugumt-en-ja-onnx), fixed at a commit and a SHA-256 like
+  every piece. An ONNX file is a graph of the runtime's own operations, not a program; what the files
+  were checked for is being the model they say: the vocabulary has the author's size, the configuration
+  names the author's model, and the translations below are right.
+- **The commas (a defect of 1.4.0).** Reading FuguMT's tokenizer showed `unk_id: 2` beside a list where
+  the piece number 2 is the word mark, and number 1 is `<unk>`. The first translator's file is the same,
+  with a comma at number 2: the converters write SentencePiece's own number there. Taken as written, the
+  comma was the "unknown" piece: a comma heard was scored as an unknown character, and a comma the
+  translator wrote was left out of what it said ("Good morning guys."). The unknown piece is now the one
+  named `<unk>`, and the number only when no piece has that name.
+Measured (the recording and machine of ADR-025): Japanese per sentence, hearing 0.2 to 0.45 s, the two
+translations 0.2 to 0.4 s, speaking 0.7 to 2.0 s (the longest sentence is 7.5 s of Japanese speech): two
+to three seconds after the person stops, a second more than English. The five sentences came out as
+おはようございます。 / 今日は、新しい翻訳システムの仕組みをご紹介します。 / 最寄りの駅はどこですか。 /
+私は10年間プログラミングに取り組んでいて、私は自分のやりたいことをしています。 /
+明日雨が降るから傘を持っていった方がいいよ。: right, but for the fourth, where "I like what I do" became
+"I do what I want to do". English after the fix: "Good morning, guys." and "Tomorrow's gonna rain, so you
+better take an umbrella.", each sentence heard back by the recognizer as it was written. The program's
+own fetch of the Japanese pieces took 16 s and left the same files as a download by hand.
+Limits, as they are:
+- The Japanese speech was not listened to by a recognizer (the one here hears European languages): that
+  it says the text rests on Supertonic and on its length, not on a check.
+- Two translations in a row add their errors, and the first one's English is colloquial ("gonna"). A
+  greedy decoding is used for both; FuguMT's own setting is a beam of 12.
+- Speaking Japanese is the slowest stage: Supertonic takes about a third of the audio's length.
+- Japanese is a language to speak, not to hear: someone speaking Japanese into the microphone is not
+  understood (another recognizer and translator, another download).
+Checks: a unit test for a tokenizer file whose `unk_id` points at a comma (the comma is cut and read
+back, an unknown character is `<unk>`); the pieces each language needs, and what is missing with
+English's all there; the language and the voice saved, read back and told to the session, and what is to
+fetch asked again when the language changes; the board keeping both; the names of the voices.
+`tests/interp.rs` has a second test, for Japanese (sentences with kana, speech of a believable length),
+skipped like the first without the pieces. The poses for the pictures include `interpreter-ja`, whose
+Japanese is drawn with the fonts of ADR-024.

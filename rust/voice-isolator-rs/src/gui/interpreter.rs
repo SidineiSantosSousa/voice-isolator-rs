@@ -1,7 +1,7 @@
-//! The interpreter on the Main page: its switch beside Mute and Bypass, and
-//! under them what it needs or is doing. Its pieces (681 MB of other
-//! projects' models) are fetched from here, when the person asks, and never
-//! before.
+//! The interpreter on the Main page: its switch and its language beside
+//! Mute and Bypass, and under them what it needs or is doing. Its pieces
+//! (other projects' models, 681 MB for English) are fetched from here, when
+//! the person asks, and never before.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
-use voice_isolator::interp::{self, pieces, Report, Stage};
+use voice_isolator::interp::{self, pieces, Language, Report, Stage};
 
 use super::{Gui, Phase, RED, YELLOW};
 
@@ -21,19 +21,38 @@ struct Fetch {
     done: Receiver<Result<(), String>>,
 }
 
-#[derive(Default)]
 pub struct InterpreterState {
     /// The switch, as the person left it (saved).
     pub on: bool,
+    /// The language spoken (saved).
+    pub to: Language,
+    /// Which of the preset voices speaks, for a language spoken by one
+    /// (saved).
+    pub speaker: usize,
     fetch: Option<Fetch>,
     /// Why the last fetch stopped, if it failed.
     error: Option<String>,
-    /// The bytes still to fetch, and when that was looked at.
-    missing: Option<(u64, Instant)>,
+    /// The bytes still to fetch for a language, and when that was looked at.
+    missing: Option<(u64, Instant, Language)>,
     /// A picture of the documentation: what it shows of the interpreter.
     pub posed: Option<Report>,
     /// The pieces' folder, when it is not the program's own (tests).
     pub place: Option<PathBuf>,
+}
+
+impl Default for InterpreterState {
+    fn default() -> InterpreterState {
+        InterpreterState {
+            on: false,
+            to: Language::default(),
+            speaker: interp::DEFAULT_SPEAKER,
+            fetch: None,
+            error: None,
+            missing: None,
+            posed: None,
+            place: None,
+        }
+    }
 }
 
 /// How often the pieces' folder is looked at.
@@ -45,16 +64,17 @@ impl InterpreterState {
         self.place.clone().unwrap_or_else(pieces::folder)
     }
 
-    /// The bytes of the pieces not yet fetched: 0 when it can run.
+    /// The bytes of the pieces not yet fetched for the language chosen: 0
+    /// when it can run.
     pub fn missing(&mut self) -> u64 {
         if self.posed.is_some() {
             return 0;
         }
         match self.missing {
-            Some((bytes, at)) if at.elapsed() < LOOK_EVERY => bytes,
+            Some((bytes, at, to)) if to == self.to && at.elapsed() < LOOK_EVERY => bytes,
             _ => {
-                let bytes = pieces::missing_bytes(&self.folder());
-                self.missing = Some((bytes, Instant::now()));
+                let bytes = pieces::missing_bytes(&self.folder(), self.to);
+                self.missing = Some((bytes, Instant::now(), self.to));
                 bytes
             }
         }
@@ -70,11 +90,11 @@ impl InterpreterState {
         let progress = Arc::new(Mutex::new(None));
         let (tx, done) = mpsc::channel();
         let (stop, told) = (cancel.clone(), progress.clone());
-        let folder = self.folder();
+        let (folder, to) = (self.folder(), self.to);
         let spawned = std::thread::Builder::new()
             .name("interpreter pieces".into())
             .spawn(move || {
-                let result = pieces::fetch_missing(&folder, &stop, &mut |now| {
+                let result = pieces::fetch_missing(&folder, to, &stop, &mut |now| {
                     *told.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
                 });
                 let _ = tx.send(result.map_err(|e| format!("{e:#}")));
@@ -107,9 +127,27 @@ fn megabytes(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
+/// The name of a preset voice: five of women, then five of men.
+fn speaker_name(portuguese: bool, speaker: usize) -> String {
+    let (kind, number) = (speaker / 5, speaker % 5 + 1);
+    match (portuguese, kind) {
+        (true, 0) => format!("Feminina {number}"),
+        (true, _) => format!("Masculina {number}"),
+        (false, 0) => format!("Female {number}"),
+        (false, _) => format!("Male {number}"),
+    }
+}
+
 impl Gui {
+    fn language_name(&self, language: Language) -> &'static str {
+        match language {
+            Language::English => self.tr("inglês", "English"),
+            Language::Japanese => self.tr("japonês", "Japanese"),
+        }
+    }
+
     /// What the session is told: the interpreter runs when it is switched
-    /// on and its pieces are there. Never in a self-check fed from a file.
+    /// on and its pieces are there. Never in a self-check.
     pub(super) fn interpreter_wanted(&mut self) -> bool {
         // here, and not where it is drawn: a fetch ends on any page, and
         // with the window hidden
@@ -118,16 +156,31 @@ impl Gui {
         self.interpreter.on && !rehearsal && self.interpreter.missing() == 0
     }
 
-    /// The switch, in the row of Mute and Bypass.
+    /// The switch and the language, in the row of Mute and Bypass.
     pub(super) fn interpreter_switch(&mut self, ui: &mut egui::Ui) {
-        let before = self.interpreter.on;
-        let label = self.tr("Intérprete (inglês)", "Interpreter (English)");
+        let before = (self.interpreter.on, self.interpreter.to);
+        let label = self.tr("Intérprete", "Interpreter");
         ui.toggle_value(&mut self.interpreter.on, label)
             .on_hover_text(self.tr(
-                "Envia a tradução para o inglês do que você fala (português, espanhol, francês, italiano), falada com a sua voz, um a dois segundos depois de cada frase. A sua voz original não é enviada. Com o Desvio ligado, traduz o microfone sem filtro.",
-                "Sends the English translation of what you say (Portuguese, Spanish, French, Italian), spoken with your voice, one to two seconds after each sentence. Your own voice is not sent. With Bypass on, the unfiltered microphone is translated.",
+                "Envia a tradução do que você fala (português, espanhol, francês, italiano), falada depois de cada frase: em inglês com a sua própria voz, um a dois segundos depois; em japonês com uma voz pronta, dois a três segundos depois. A sua voz original não é enviada. Com o Desvio ligado, traduz o microfone sem filtro.",
+                "Sends the translation of what you say (Portuguese, Spanish, French, Italian), spoken after each sentence: in English with your own voice, one to two seconds later; in Japanese with a preset voice, two to three seconds later. Your own voice is not sent. With Bypass on, the unfiltered microphone is translated.",
             ));
-        if self.interpreter.on != before {
+        let mut to = self.interpreter.to;
+        egui::ComboBox::from_id_salt("interpret_to")
+            .selected_text(self.language_name(to))
+            .width(90.0)
+            .show_ui(ui, |ui| {
+                for language in Language::ALL {
+                    ui.selectable_value(&mut to, language, self.language_name(language));
+                }
+            })
+            .response
+            .on_hover_text(self.tr(
+                "O idioma em que a tradução é falada. Trocar com a sessão ativa recarrega os modelos do intérprete (alguns segundos).",
+                "The language the translation is spoken in. Changing it with a session running loads the interpreter's models again (a few seconds).",
+            ));
+        self.interpreter.to = to;
+        if (self.interpreter.on, self.interpreter.to) != before {
             self.save_settings();
         }
     }
@@ -183,12 +236,14 @@ impl Gui {
         let missing = self.interpreter.missing();
         if missing > 0 {
             let text = format!(
-                "{} {} MB {}",
-                self.tr("O intérprete precisa de", "The interpreter needs"),
+                "{} ({}) {} {} MB {}",
+                self.tr("O intérprete", "The interpreter"),
+                self.language_name(self.interpreter.to),
+                self.tr("precisa baixar", "needs to download"),
                 megabytes(missing),
                 self.tr(
-                    "de modelos de outros projetos (reconhecedor de fala, tradutor e voz), baixados uma vez; ocupam cerca de 1 GB no disco.",
-                    "of other projects' models (speech recognizer, translator and voice), fetched once; about 1 GB on the disk.",
+                    "de modelos de outros projetos (reconhecedor de fala, tradutor e voz), uma vez só; no disco eles ocupam cerca de uma vez e meia isso.",
+                    "of other projects' models (speech recognizer, translator and voice), once; on the disk they take about one and a half times that.",
                 )
             );
             let fetch = self.tr("Baixar", "Download");
@@ -218,6 +273,9 @@ impl Gui {
             Some(posed) => posed.clone(),
             None => self.controls.interpreter.report(),
         };
+        // what was said may be in letters the window's fonts do not have
+        let ctx = ui.ctx().clone();
+        self.fonts.cover(&ctx, [report.said.as_str()]);
         match &report.stage {
             _ if !running => {
                 ui.small(self.tr(
@@ -272,7 +330,15 @@ impl Gui {
                 }
             }
         }
-        // the voice it speaks with, and the way to forget it
+        match self.interpreter.to {
+            Language::English => self.own_voice_ui(ui, &report),
+            Language::Japanese => self.speaker_ui(ui),
+        }
+    }
+
+    /// The person's own voice, which English is spoken with: how much of
+    /// it is learnt, and the way to forget it.
+    fn own_voice_ui(&mut self, ui: &mut egui::Ui, report: &Report) {
         if report.stage == Stage::Ready && report.voice < 7.9 {
             ui.small(format!(
                 "{} {:.0} / 8 s",
@@ -295,5 +361,45 @@ impl Gui {
                 interp::forget_own_voice(&folder);
             }
         }
+    }
+
+    /// The preset voice that speaks: the next sentence is said with it.
+    fn speaker_ui(&mut self, ui: &mut egui::Ui) {
+        let before = self.interpreter.speaker;
+        let mut speaker = before.min(interp::SPEAKERS - 1);
+        let portuguese = self.portuguese;
+        ui.horizontal(|ui| {
+            ui.small(self.tr("Voz:", "Voice:"));
+            egui::ComboBox::from_id_salt("interpret_voice")
+                .selected_text(RichText::new(speaker_name(portuguese, speaker)).small())
+                .width(110.0)
+                .show_ui(ui, |ui| {
+                    for number in 0..interp::SPEAKERS {
+                        ui.selectable_value(&mut speaker, number, speaker_name(portuguese, number));
+                    }
+                })
+                .response
+                .on_hover_text(self.tr(
+                    "Em japonês a tradução é falada por uma voz pronta: o modelo que imita a sua voz só fala inglês.",
+                    "In Japanese the translation is spoken by a preset voice: the model that takes your voice speaks English only.",
+                ));
+        });
+        if speaker != before {
+            self.interpreter.speaker = speaker;
+            self.save_settings();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::speaker_name;
+
+    #[test]
+    fn the_preset_voices_are_named_five_and_five() {
+        assert_eq!(speaker_name(true, 0), "Feminina 1");
+        assert_eq!(speaker_name(true, 4), "Feminina 5");
+        assert_eq!(speaker_name(true, 5), "Masculina 1");
+        assert_eq!(speaker_name(false, 9), "Male 5");
     }
 }

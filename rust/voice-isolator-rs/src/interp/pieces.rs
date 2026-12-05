@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, bail, Context, Result};
 
+use super::Language;
 use crate::registry;
 
 enum Place {
@@ -19,6 +20,15 @@ enum Place {
     Archive(&'static [(&'static str, &'static str)]),
 }
 
+/// What a piece is needed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// Whatever language is spoken.
+    Always,
+    /// To speak this language.
+    To(Language),
+}
+
 pub struct Piece {
     /// What it is, for a message.
     pub name: &'static str,
@@ -27,6 +37,7 @@ pub struct Piece {
     /// The bytes of the download.
     pub bytes: u64,
     pub licence: &'static str,
+    need: Need,
     place: Place,
 }
 
@@ -50,7 +61,19 @@ macro_rules! opus_mt {
     };
 }
 
-/// Portuguese (and the other Romance languages) heard, English spoken.
+/// The translator from English into Japanese (FuguMT), as exported for
+/// transformers.js, at a fixed commit.
+macro_rules! fugumt {
+    ($file:literal) => {
+        concat!(
+            "https://huggingface.co/Kadonox/fugumt-en-ja-onnx/resolve/0997e6ce157c3e784fcfc9917bf57ab4c74dbadc/",
+            $file
+        )
+    };
+}
+
+/// Portuguese (and the other Romance languages) heard; English spoken, or
+/// Japanese through it.
 pub const PIECES: &[Piece] = &[
     Piece {
         name: "sherpa-onnx 2.0.3 and its ONNX Runtime",
@@ -58,6 +81,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "61a0b0371b54554c65068f994c83de482e78928fa9d0b7dfb7c35a451595e7fb",
         bytes: 8_551_938,
         licence: "Apache-2.0 (sherpa-onnx), MIT (ONNX Runtime)",
+        need: Need::Always,
         place: Place::Archive(&[
             ("lib/onnxruntime.dll", "lib/onnxruntime.dll"),
             (
@@ -73,6 +97,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
         bytes: 643_854,
         licence: "MIT",
+        need: Need::Always,
         place: Place::File("vad/silero_vad.onnx"),
     },
     Piece {
@@ -81,6 +106,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "1495e91b59d7fc53ddca91f3431758ec99f8fa253fdb0e1e851be0f72b14b0f9",
         bytes: 487_211_443,
         licence: "CC-BY-4.0",
+        need: Need::Always,
         place: Place::Archive(&[
             ("encoder.int8.onnx", "asr/encoder.int8.onnx"),
             ("decoder.int8.onnx", "asr/decoder.int8.onnx"),
@@ -94,6 +120,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "df1876a346b1852ef4590bc74c6e180eb2ba10193cf2bded24c31876f357d83c",
         bytes: 1_361,
         licence: "Apache-2.0",
+        need: Need::Always,
         place: Place::File("mt/config.json"),
     },
     Piece {
@@ -102,6 +129,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "34979cc78f4dfa92f7b39ad8f0d4068dc7d1be61940f09db5ac77818e013bd99",
         bytes: 6_120_151,
         licence: "Apache-2.0",
+        need: Need::Always,
         place: Place::File("mt/tokenizer.json"),
     },
     Piece {
@@ -110,6 +138,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "13750ba31ee80c88f6bbb28aa03320674c50394efb95f791d5c4f5c8894232bf",
         bytes: 52_899_741,
         licence: "Apache-2.0",
+        need: Need::Always,
         place: Place::File("mt/onnx/encoder_model_quantized.onnx"),
     },
     Piece {
@@ -118,6 +147,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "5c0d95a8072a463c747343cf25ac9b4a17e9a90e08131e7efab12691ca13c979",
         bytes: 60_212_803,
         licence: "Apache-2.0",
+        need: Need::Always,
         place: Place::File("mt/onnx/decoder_model_merged_quantized.onnx"),
     },
     Piece {
@@ -126,6 +156,7 @@ pub const PIECES: &[Piece] = &[
         sha256: "f4da7c7bd465f7b91e89191487fe90504396a51d6f0bcf94d0787633e2657293",
         bytes: 98_337_865,
         licence: "CC-BY-4.0",
+        need: Need::To(Language::English),
         place: Place::Archive(&[
             ("lm_flow.int8.onnx", "tts/lm_flow.int8.onnx"),
             ("lm_main.int8.onnx", "tts/lm_main.int8.onnx"),
@@ -135,6 +166,66 @@ pub const PIECES: &[Piece] = &[
             ("vocab.json", "tts/vocab.json"),
             ("token_scores.json", "tts/token_scores.json"),
             ("LICENSE", "tts/LICENSE"),
+        ]),
+    },
+    Piece {
+        name: "translator into Japanese, its settings (FuguMT en-ja)",
+        url: fugumt!("config.json"),
+        sha256: "add3cc696c382672ac06c390cb9877b0eb6b6cf49da8d2e0bb0c710e6145b9df",
+        bytes: 1_045,
+        licence: "CC-BY-SA-4.0",
+        need: Need::To(Language::Japanese),
+        place: Place::File("mt-en-ja/config.json"),
+    },
+    Piece {
+        name: "translator into Japanese, its words (FuguMT en-ja)",
+        url: fugumt!("tokenizer.json"),
+        sha256: "d69293c4be36a8396f33befcc2ab4f2badeb048a33d824a104c794e11726cb7b",
+        bytes: 3_099_932,
+        licence: "CC-BY-SA-4.0",
+        need: Need::To(Language::Japanese),
+        place: Place::File("mt-en-ja/tokenizer.json"),
+    },
+    Piece {
+        name: "translator into Japanese, the reader (FuguMT en-ja)",
+        url: fugumt!("onnx/encoder_model_quantized.onnx"),
+        sha256: "60b290662bcb83d7ac1f20749dcbac95d4ff92752389ae418fd514ef0d4ce50b",
+        bytes: 35_979_078,
+        licence: "CC-BY-SA-4.0",
+        need: Need::To(Language::Japanese),
+        place: Place::File("mt-en-ja/onnx/encoder_model_quantized.onnx"),
+    },
+    Piece {
+        name: "translator into Japanese, the writer (FuguMT en-ja)",
+        url: fugumt!("onnx/decoder_model_merged_quantized.onnx"),
+        sha256: "669dbec3443a70f278b9e713598751d0f34d5b0b28aeab8d0f1a9f20ccd87c97",
+        bytes: 108_678_224,
+        licence: "CC-BY-SA-4.0",
+        need: Need::To(Language::Japanese),
+        place: Place::File("mt-en-ja/onnx/decoder_model_merged_quantized.onnx"),
+    },
+    Piece {
+        name: "voice (Supertonic 3, preset voices)",
+        url: sherpa!("tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2"),
+        sha256: "82fa96f91c4ef8abaae3a14a3f4153facf88bed821d1f7331cec2700f432c427",
+        bytes: 128_774_318,
+        licence: "OpenRAIL-M (model), MIT (code)",
+        need: Need::To(Language::Japanese),
+        place: Place::Archive(&[
+            (
+                "duration_predictor.int8.onnx",
+                "tts-ja/duration_predictor.int8.onnx",
+            ),
+            ("text_encoder.int8.onnx", "tts-ja/text_encoder.int8.onnx"),
+            (
+                "vector_estimator.int8.onnx",
+                "tts-ja/vector_estimator.int8.onnx",
+            ),
+            ("vocoder.int8.onnx", "tts-ja/vocoder.int8.onnx"),
+            ("tts.json", "tts-ja/tts.json"),
+            ("unicode_indexer.bin", "tts-ja/unicode_indexer.bin"),
+            ("voice.bin", "tts-ja/voice.bin"),
+            ("LICENSE", "tts-ja/LICENSE"),
         ]),
     },
 ];
@@ -161,6 +252,9 @@ pub struct Layout {
     pub asr: PathBuf,
     pub mt: PathBuf,
     pub tts: PathBuf,
+    /// The translator from English into Japanese, and the voice for it.
+    pub mt_ja: PathBuf,
+    pub tts_ja: PathBuf,
     /// Some seconds of the person's own speech, kept from one session to
     /// the next: the voice the translation is spoken with.
     pub own_voice: PathBuf,
@@ -173,6 +267,8 @@ pub fn layout(folder: &Path) -> Layout {
         asr: folder.join("asr"),
         mt: folder.join("mt"),
         tts: folder.join("tts"),
+        mt_ja: folder.join("mt-en-ja"),
+        tts_ja: folder.join("tts-ja"),
         own_voice: folder.join("own-voice.wav"),
     }
 }
@@ -189,16 +285,24 @@ impl Piece {
     pub fn present(&self, folder: &Path) -> bool {
         self.files().iter().all(|f| folder.join(f).is_file())
     }
+
+    /// Whether the interpreter needs it to speak `to`.
+    pub fn needed(&self, to: Language) -> bool {
+        self.need == Need::Always || self.need == Need::To(to)
+    }
 }
 
-/// The pieces not yet in `folder`.
-pub fn missing(folder: &Path) -> Vec<&'static Piece> {
-    PIECES.iter().filter(|p| !p.present(folder)).collect()
+/// The pieces needed to speak `to` that are not yet in `folder`.
+pub fn missing(folder: &Path, to: Language) -> Vec<&'static Piece> {
+    PIECES
+        .iter()
+        .filter(|p| p.needed(to) && !p.present(folder))
+        .collect()
 }
 
-/// The bytes still to download.
-pub fn missing_bytes(folder: &Path) -> u64 {
-    missing(folder).iter().map(|p| p.bytes).sum()
+/// The bytes still to download to speak `to`.
+pub fn missing_bytes(folder: &Path, to: Language) -> u64 {
+    missing(folder, to).iter().map(|p| p.bytes).sum()
 }
 
 /// How far a fetch of the missing pieces is.
@@ -212,17 +316,19 @@ pub struct Progress {
     pub unpacking: bool,
 }
 
-/// Fetches what is missing in `folder`. A file lands only whole and
-/// checked; a fetch that was stopped goes on from the pieces it finished.
+/// Fetches what is missing in `folder` to speak `to`. A file lands only
+/// whole and checked; a fetch that was stopped goes on from the pieces it
+/// finished.
 pub fn fetch_missing(
     folder: &Path,
+    to: Language,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(Progress),
 ) -> Result<()> {
     if !supported() {
         bail!("the interpreter's library is fetched for 64-bit Windows only");
     }
-    let wanted = missing(folder);
+    let wanted = missing(folder, to);
     let total: u64 = wanted.iter().map(|p| p.bytes).sum();
     let mut done = 0u64;
     for piece in wanted {
@@ -354,7 +460,9 @@ mod tests {
             );
             // the sources are the projects' own, at a fixed release or commit
             assert!(
-                piece.url.starts_with(sherpa!("")) || piece.url.starts_with(opus_mt!("")),
+                piece.url.starts_with(sherpa!(""))
+                    || piece.url.starts_with(opus_mt!(""))
+                    || piece.url.starts_with(fugumt!("")),
                 "{}",
                 piece.url
             );
@@ -364,25 +472,75 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), places.len(), "two pieces write the same file");
-        // about 680 MiB in all, as the window says before fetching
-        let total: u64 = PIECES.iter().map(|p| p.bytes).sum();
-        assert!((700_000_000..730_000_000).contains(&total), "{total}");
+        // 681 MiB for English and 851 MiB for Japanese, as the window says
+        // before fetching; with English there, Japanese is 264 MiB more
+        let total = |to| -> u64 {
+            PIECES
+                .iter()
+                .filter(|p| p.needed(to))
+                .map(|p| p.bytes)
+                .sum()
+        };
+        let (english, japanese) = (total(Language::English), total(Language::Japanese));
+        assert_eq!(english.div_ceil(1 << 20), 681);
+        assert_eq!(japanese.div_ceil(1 << 20), 851);
+        let both: u64 = PIECES.iter().map(|p| p.bytes).sum();
+        assert_eq!((both - english).div_ceil(1 << 20), 264);
+    }
+
+    #[test]
+    fn a_language_needs_its_own_translator_and_voice_only() {
+        let needed = |to| -> Vec<&str> {
+            PIECES
+                .iter()
+                .filter(|p| p.needed(to))
+                .map(|p| p.name)
+                .collect()
+        };
+        let (english, japanese) = (needed(Language::English), needed(Language::Japanese));
+        assert!(english.iter().any(|n| n.contains("Pocket")));
+        assert!(!english
+            .iter()
+            .any(|n| n.contains("FuguMT") || n.contains("Supertonic")));
+        assert!(japanese.iter().any(|n| n.contains("Supertonic")));
+        assert_eq!(japanese.iter().filter(|n| n.contains("FuguMT")).count(), 4);
+        assert!(!japanese.iter().any(|n| n.contains("Pocket")));
+        // what hears, and what turns into English, is for both
+        for shared in ["Silero", "Parakeet", "ROMANCE-en", "sherpa-onnx"] {
+            assert!(english.iter().any(|n| n.contains(shared)), "{shared}");
+            assert!(japanese.iter().any(|n| n.contains(shared)), "{shared}");
+        }
     }
 
     #[test]
     fn a_folder_without_a_piece_says_which() {
         let dir = std::env::temp_dir().join(format!("vi-pieces-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(missing(&dir).len(), PIECES.len());
+        let english = Language::English;
+        let all = PIECES.iter().filter(|p| p.needed(english)).count();
+        assert_eq!(missing(&dir, english).len(), all);
         std::fs::create_dir_all(dir.join("vad")).unwrap();
         std::fs::write(dir.join("vad/silero_vad.onnx"), b"x").unwrap();
-        let lacking = missing(&dir);
-        assert_eq!(lacking.len(), PIECES.len() - 1);
+        let lacking = missing(&dir, english);
+        assert_eq!(lacking.len(), all - 1);
         assert!(lacking.iter().all(|p| !p.name.contains("Silero")));
-        assert_eq!(
-            missing_bytes(&dir),
-            PIECES.iter().map(|p| p.bytes).sum::<u64>() - 643_854
-        );
+        let bytes: u64 = PIECES
+            .iter()
+            .filter(|p| p.needed(english))
+            .map(|p| p.bytes)
+            .sum();
+        assert_eq!(missing_bytes(&dir, english), bytes - 643_854);
+        // with everything English needs, Japanese still lacks its own
+        for file in PIECES
+            .iter()
+            .filter(|p| p.needed(english))
+            .flat_map(|p| p.files())
+        {
+            std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        assert!(missing(&dir, english).is_empty());
+        assert_eq!(missing(&dir, Language::Japanese).len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

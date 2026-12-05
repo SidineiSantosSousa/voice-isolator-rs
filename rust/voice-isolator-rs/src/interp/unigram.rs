@@ -48,10 +48,18 @@ impl Unigram {
             pieces.push(piece.to_string());
             scores.push(entry[1].as_f64().unwrap_or(0.0) as f32);
         }
-        let unknown = model["unk_id"]
-            .as_u64()
-            .ok_or_else(|| anyhow!("tokenizer.json names no unknown piece"))?
-            as u32;
+        // the piece named <unk> is the unknown one. The converters of
+        // Marian models write SentencePiece's own number as `unk_id`, which
+        // in this list is another piece (a comma, or the word mark): read
+        // as it is written, commas would be lost
+        let named = pieces.iter().position(|p| p == "<unk>");
+        let unknown = match named {
+            Some(at) => at as u32,
+            None => model["unk_id"]
+                .as_u64()
+                .ok_or_else(|| anyhow!("tokenizer.json names no unknown piece"))?
+                as u32,
+        };
         if unknown as usize >= pieces.len() {
             return Err(anyhow!(
                 "tokenizer.json: the unknown piece is not in the vocabulary"
@@ -192,6 +200,25 @@ mod tests {
         let ids = u.encode("bom, dia");
         assert_eq!(u.decode(&ids, &[0, 1]), "bom, dia");
         assert_eq!(u.decode(&[3, 1, 4, 0], &[0, 1]), "bom dia");
+    }
+
+    #[test]
+    fn the_unknown_piece_is_the_one_named_so() {
+        // as the Marian models' files have it: `unk_id` points at a comma
+        let json = r#"{"model": {"type": "Unigram", "unk_id": 2, "vocab": [
+            ["</s>", 0.0], ["<unk>", 0.0], [",", -2.0], ["▁bom", -4.0], ["▁dia", -4.5]
+        ]}}"#;
+        let u = Unigram::from_tokenizer_json(json).unwrap();
+        assert_eq!(u.unknown, 1);
+        let ids = u.encode("bom, dia");
+        assert_eq!(ids, vec![3, 2, 4]);
+        // the comma is a piece like another, and is read back
+        assert_eq!(u.decode(&ids, &[0, u.unknown]), "bom, dia");
+        assert_eq!(u.encode("bom 会議"), vec![3, 1]);
+        // without a piece of that name, the number is taken
+        let json =
+            r#"{"model": {"type": "Unigram", "unk_id": 0, "vocab": [["?", 0.0], ["a", -1.0]]}}"#;
+        assert_eq!(Unigram::from_tokenizer_json(json).unwrap().unknown, 0);
     }
 
     #[test]

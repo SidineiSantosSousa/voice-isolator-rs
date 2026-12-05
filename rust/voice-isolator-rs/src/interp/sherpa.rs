@@ -60,6 +60,7 @@ struct Fns {
     tts_new: unsafe extern "C" fn(*const sys::OfflineTtsConfig) -> P,
     tts_free: unsafe extern "C" fn(P),
     tts_rate: unsafe extern "C" fn(P) -> i32,
+    tts_speakers: unsafe extern "C" fn(P) -> i32,
     tts_generate: unsafe extern "C" fn(
         P,
         *const c_char,
@@ -127,6 +128,7 @@ impl Sherpa {
                 tts_new: sym!(lib, "CreateOfflineTts"),
                 tts_free: sym!(lib, "DestroyOfflineTts"),
                 tts_rate: sym!(lib, "OfflineTtsSampleRate"),
+                tts_speakers: sym!(lib, "OfflineTtsNumSpeakers"),
                 tts_generate: sym!(lib, "OfflineTtsGenerateWithConfig"),
                 audio_free: sym!(lib, "DestroyOfflineTtsGeneratedAudio"),
             }
@@ -396,6 +398,16 @@ pub struct Voice {
     sherpa: Arc<Sherpa>,
     p: P,
     rate: u32,
+    kind: VoiceKind,
+}
+
+/// How a voice is told what to sound like.
+enum VoiceKind {
+    /// By some seconds of anyone's speech.
+    Cloning,
+    /// By the number of one of its own voices; it speaks the language
+    /// named here (`{"lang": "ja"}`).
+    Preset { extra: CString, voices: usize },
 }
 
 // SAFETY: owned by one thread at a time
@@ -445,7 +457,61 @@ impl Voice {
             sherpa: sherpa.clone(),
             p,
             rate,
+            kind: VoiceKind::Cloning,
         })
+    }
+
+    /// Supertone's Supertonic 3, from the folder of its sherpa-onnx
+    /// package: speaks `language` ("ja", "pt", "en"... one of its 31) with
+    /// one of its own voices.
+    pub fn supertonic(
+        sherpa: &Arc<Sherpa>,
+        dir: &Path,
+        threads: usize,
+        language: &str,
+    ) -> Result<Voice> {
+        let mut strings = Strings::default();
+        let mut config: sys::OfflineTtsConfig = sys::zeroed();
+        let model = &mut config.model.supertonic;
+        model.duration_predictor = strings.file(dir, "duration_predictor.int8.onnx")?;
+        model.text_encoder = strings.file(dir, "text_encoder.int8.onnx")?;
+        model.vector_estimator = strings.file(dir, "vector_estimator.int8.onnx")?;
+        model.vocoder = strings.file(dir, "vocoder.int8.onnx")?;
+        model.tts_json = strings.file(dir, "tts.json")?;
+        model.unicode_indexer = strings.file(dir, "unicode_indexer.bin")?;
+        model.voice_style = strings.file(dir, "voice.bin")?;
+        config.model.num_threads = threads.max(1) as i32;
+        config.model.provider = strings.text("cpu");
+        config.max_num_sentences = 1;
+        // SAFETY: a whole configuration, its strings alive
+        let p = unsafe { (sherpa.f.tts_new)(&config) };
+        if p.is_null() {
+            bail!("the voice could not be made from {}", dir.display());
+        }
+        // SAFETY: a voice of this library
+        let (rate, voices) = unsafe { ((sherpa.f.tts_rate)(p), (sherpa.f.tts_speakers)(p)) };
+        let language: String = language
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        Ok(Voice {
+            sherpa: sherpa.clone(),
+            p,
+            rate: rate.max(1) as u32,
+            kind: VoiceKind::Preset {
+                extra: CString::new(format!("{{\"lang\": \"{language}\"}}"))?,
+                voices: voices.max(1) as usize,
+            },
+        })
+    }
+
+    /// How many voices of its own it has: 0 for one that speaks with the
+    /// voice of a reference.
+    pub fn voices(&self) -> usize {
+        match &self.kind {
+            VoiceKind::Cloning => 0,
+            VoiceKind::Preset { voices, .. } => *voices,
+        }
     }
 
     /// The rate of what it speaks.
@@ -453,26 +519,40 @@ impl Voice {
         self.rate
     }
 
-    /// Speaks `text` with the voice of `reference` (some seconds of speech,
-    /// at `reference_rate`). `heard` is given each part as it is made, and
-    /// stops the voice by answering `false`; the whole is returned.
+    /// Speaks `text`: with the voice of `reference` (some seconds of
+    /// speech, at `reference_rate`) when it is a voice that takes one, with
+    /// its own voice number `voice` otherwise. `heard` is given each part
+    /// as it is made, and stops the voice by answering `false`; the whole
+    /// is returned.
     pub fn speak(
         &self,
         text: &str,
         reference: &[f32],
         reference_rate: u32,
+        voice: usize,
         heard_by: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<Vec<f32>> {
         let text = CString::new(text.replace('\0', " "))?;
         // the library reads at most these seconds of the reference
-        let extra = CString::new("{\"max_reference_audio_len\": 10.0, \"seed\": 42}")?;
+        let cloning = CString::new("{\"max_reference_audio_len\": 10.0, \"seed\": 42}")?;
         let mut config: sys::GenerationConfig = sys::zeroed();
         config.silence_scale = 0.2;
-        config.speed = 1.0;
-        config.reference_audio = reference.as_ptr();
-        config.reference_audio_len = reference.len() as i32;
-        config.reference_sample_rate = reference_rate as i32;
-        config.extra = extra.as_ptr();
+        match &self.kind {
+            VoiceKind::Cloning => {
+                config.speed = 1.0;
+                config.reference_audio = reference.as_ptr();
+                config.reference_audio_len = reference.len() as i32;
+                config.reference_sample_rate = reference_rate as i32;
+                config.extra = cloning.as_ptr();
+            }
+            VoiceKind::Preset { extra, voices } => {
+                // the model's own pace and number of steps
+                config.speed = 1.05;
+                config.num_steps = 8;
+                config.sid = (voice % voices) as i32;
+                config.extra = extra.as_ptr();
+            }
+        }
         let mut sink = Sink(heard_by);
         // SAFETY: the text, the configuration and the sink live through the
         // call; the audio is copied before it is freed

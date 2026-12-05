@@ -2,7 +2,11 @@
 //! speech the detector cuts, what the recognizer writes for each, its
 //! translation, and the voice speaking it; with the time each takes.
 //!
-//! cargo run --release --example interp_probe -- <pieces dir> <in.wav> <out.wav> [threads]
+//! cargo run --release --example interp_probe -- <pieces dir> <in.wav> <out.wav> [threads] [ja [voice]]
+//!
+//! With `ja` the English is turned into Japanese and spoken by one of the
+//! preset voices; with `ja voices` a sentence is spoken by each of them, and
+//! the pitch of each is printed.
 
 use std::path::Path;
 use std::time::Instant;
@@ -42,7 +46,32 @@ fn main() -> Result<()> {
     let mut translator = Translator::load(&env, &root.join("mt"), threads)?;
     println!("translator loaded ({:.2} s)", t.elapsed().as_secs_f64());
     let t = Instant::now();
-    let voice = Voice::pocket(&sherpa, &root.join("tts"), threads)?;
+    let japanese = args.get(5).is_some_and(|l| l == "ja");
+    let preset: usize = args.get(6).and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut second = match japanese {
+        true => Some(Translator::load(&env, &root.join("mt-en-ja"), threads)?),
+        false => None,
+    };
+    let voice = match japanese {
+        true => Voice::supertonic(&sherpa, &root.join("tts-ja"), threads, "ja")?,
+        false => Voice::pocket(&sherpa, &root.join("tts"), threads)?,
+    };
+    if args.get(6).is_some_and(|v| v == "voices") {
+        let text = "おはようございます。今日は新しい翻訳システムを紹介します。";
+        for number in 0..voice.voices() {
+            let t = Instant::now();
+            let spoken = voice.speak(text, &[], RATE, number, &mut |_| true)?;
+            println!(
+                "voice {number}: {:.0} Hz, {:.1} s of audio in {:.2} s",
+                pitch(&spoken, voice.rate() as usize),
+                spoken.len() as f64 / voice.rate() as f64,
+                t.elapsed().as_secs_f64()
+            );
+            let name = format!("{}-{number}.wav", args[3].trim_end_matches(".wav"));
+            audio::write_wav(&name, &spoken, voice.rate() as usize, audio::Subtype::Pcm16)?;
+        }
+        return Ok(());
+    }
     println!(
         "voice loaded, {} Hz ({:.2} s)",
         voice.rate(),
@@ -68,11 +97,15 @@ fn main() -> Result<()> {
         let text = recognizer.transcribe(&s.samples, RATE)?;
         let heard = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let translated = translator.translate(&text)?;
+        let mut translated = translator.translate(&text)?;
+        if let Some(second) = &mut second {
+            println!("  through: {translated}");
+            translated = second.translate(&translated)?;
+        }
         let turned = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let mut first = None;
-        let spoken = voice.speak(&translated, reference, RATE, &mut |part| {
+        let spoken = voice.speak(&translated, reference, RATE, preset, &mut |part| {
             if first.is_none() && !part.is_empty() {
                 first = Some(t.elapsed().as_secs_f64());
             }
@@ -90,4 +123,39 @@ fn main() -> Result<()> {
     }
     audio::write_wav(&args[3], &out, voice.rate() as usize, audio::Subtype::Pcm16)?;
     Ok(())
+}
+
+/// The pitch of a voice, in Hz: the median, over its frames of 40 ms, of
+/// the lag between 60 and 400 Hz where a frame is most like itself.
+fn pitch(x: &[f32], rate: usize) -> f64 {
+    let frame = rate / 25;
+    let (shortest, longest) = (rate / 400, rate / 60);
+    let mut found = vec![];
+    for piece in x.chunks(frame) {
+        if piece.len() < frame {
+            break;
+        }
+        let energy: f32 = piece.iter().map(|v| v * v).sum();
+        if energy / (frame as f32) < 1e-4 {
+            continue;
+        }
+        let mut best = (0.0f32, 0usize);
+        for lag in shortest..longest.min(frame / 2) {
+            let (mut same, mut a, mut b) = (0.0f32, 0.0f32, 0.0f32);
+            for i in 0..frame - lag {
+                same += piece[i] * piece[i + lag];
+                a += piece[i] * piece[i];
+                b += piece[i + lag] * piece[i + lag];
+            }
+            let like = same / (a * b).sqrt().max(1e-9);
+            if like > best.0 {
+                best = (like, lag);
+            }
+        }
+        if best.0 > 0.6 {
+            found.push(rate as f64 / best.1 as f64);
+        }
+    }
+    found.sort_by(f64::total_cmp);
+    found.get(found.len() / 2).copied().unwrap_or(0.0)
 }

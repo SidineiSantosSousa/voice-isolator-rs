@@ -41,10 +41,19 @@ kept unchanged in the cache folder (`interpreter`).
 | Parakeet TDT 0.6b v3, int8 (`sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8`) | [nvidia/parakeet-tdt-0.6b-v3](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), NVIDIA, as converted for sherpa-onnx (`asr-models`) | CC-BY-4.0 | the recognizer: speech in 25 European languages to text |
 | OPUS-MT ROMANCE-en, quantized ONNX | [Helsinki-NLP/opus-mt-ROMANCE-en](https://huggingface.co/Helsinki-NLP/opus-mt-ROMANCE-en), University of Helsinki, as converted in [Xenova/opus-mt-ROMANCE-en](https://huggingface.co/Xenova/opus-mt-ROMANCE-en), revision `f60feaab` | Apache-2.0 | the translator; its tokenizer and its decoding loop are written in `src/interp/unigram.rs` and `src/interp/translate.rs` |
 | Pocket TTS, int8 (`sherpa-onnx-pocket-tts-int8-2026-01-26`) | [kyutai/pocket-tts](https://huggingface.co/kyutai/pocket-tts), Kyutai, as converted for sherpa-onnx (`tts-models`) | CC-BY-4.0 (weights), MIT (code) | the voice: speaks English with the voice of a few seconds of reference speech |
+| FuguMT en-ja, quantized ONNX | [staka/fugumt-en-ja](https://huggingface.co/staka/fugumt-en-ja), Satoshi Takahashi, as converted in [Kadonox/fugumt-en-ja-onnx](https://huggingface.co/Kadonox/fugumt-en-ja-onnx), revision `0997e6ce` | CC-BY-SA-4.0 | for Japanese: the translator from English, run by the same code as the first one |
+| Supertonic 3, int8 (`sherpa-onnx-supertonic-3-tts-int8-2026-05-11`) | [Supertone/supertonic-3](https://huggingface.co/Supertone/supertonic-3), Supertone Inc., as converted for sherpa-onnx (`tts-models`) | OpenRAIL-M (model), MIT (code) | for Japanese: the voice, one of the ten it comes with |
 | `ort` 2.0.0-rc.15 | [pykeio/ort](https://github.com/pykeio/ort) | MIT or Apache-2.0 | a Cargo dependency, compiled into the binaries: calls the ONNX Runtime library above (nothing of ONNX Runtime itself is compiled in) |
 | `bzip2-rs` 0.1, `tar` 0.4 | [paolobarbolini/bzip2-rs](https://github.com/paolobarbolini/bzip2-rs), [alexcrichton/tar-rs](https://github.com/alexcrichton/tar-rs) | MIT or Apache-2.0 | Cargo dependencies, compiled into the binaries: unpack the fetched archives |
 
-The voice a person hears is made from that person's own speech (the first 8 s spoken with the interpreter
+The pieces for Japanese are fetched only when Japanese is chosen. The FuguMT files are a conversion to ONNX
+published by a Hugging Face user, not by the model's author: their vocabulary has the size of the author's
+(32 001 pieces), and the translations were read and are right (ADR-026). CC-BY-SA-4.0 asks that a changed
+version of the model be shared under the same licence; nothing here changes it. Supertonic's OpenRAIL-M
+licence lists uses that are not allowed (among them deceiving people about who is speaking, and harming or
+harassing someone): whoever turns the interpreter on is bound by it.
+
+The voice a person hears in English is made from that person's own speech (the first 8 s spoken with the interpreter
 on), kept on their computer (`own-voice.wav`) and deleted with **Forget my voice**. Speaking with someone
 else's voice is not what the interpreter is for, and the models' licences and the law of the place apply to
 whoever feeds it another person's recording.
@@ -59,6 +68,8 @@ References:
 - NVIDIA, "Parakeet TDT 0.6b v3", model card, 2025.
 - J. Tiedemann and S. Thottingal, "OPUS-MT: Building open translation services for the World", EAMT 2020.
 - Kyutai, "Pocket TTS", model card, 2026.
+- S. Takahashi, "FuguMT", 2021 (Marian-NMT models for English and Japanese).
+- Supertone Inc., "Supertonic 3", model card, 2026.
 
 ## In the installer only
 

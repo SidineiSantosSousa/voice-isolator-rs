@@ -143,14 +143,24 @@ struct Args {
     #[arg(long)]
     live_input_file: Option<String>,
     /// Live mode: interpret. What is said in Portuguese (or Spanish, French,
-    /// Italian, another Romance language) is sent on in English, spoken a
-    /// sentence at a time with the speaker's own voice, one to two
-    /// seconds after each sentence ends. Needs the interpreter's pieces
+    /// Italian, another Romance language) is sent on in another language
+    /// (--interpret-to), spoken a sentence at a time, one to two seconds
+    /// after each sentence ends. Needs the interpreter's pieces
     /// (--fetch-interpreter).
     #[arg(long)]
     live_interpret: bool,
-    /// Fetch the interpreter's pieces (about 680 MB of other projects'
-    /// models, each under its own licence) into the cache folder, and exit.
+    /// The language the interpreter speaks: `en` (English, with the
+    /// speaker's own voice) or `ja` (Japanese, with a preset voice).
+    #[arg(long, default_value = "en", value_parser = ["en", "ja"])]
+    interpret_to: String,
+    /// The preset voice that speaks Japanese: 1 to 5 are women's, 6 to 10
+    /// men's.
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u8).range(1..=10))]
+    interpret_voice: u8,
+    /// Fetch the interpreter's pieces for the language of --interpret-to
+    /// (681 MB of other projects' models for English, 851 MB for Japanese,
+    /// 945 MB for both, each under its own licence) into the cache folder,
+    /// and exit.
     #[arg(long)]
     fetch_interpreter: bool,
 }
@@ -502,14 +512,20 @@ fn run_live(args: &Args) -> Result<u8> {
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
     let controls = Arc::new(live::LiveControls::default());
     if args.live_interpret {
+        let to = interpret_to(args);
         let folder = voice_isolator::interp::pieces::folder();
-        if let Some(piece) = voice_isolator::interp::pieces::missing(&folder).first() {
+        if let Some(piece) = voice_isolator::interp::pieces::missing(&folder, to).first() {
             bail!(
-                "--live-interpret: the {} is not in {}. Fetch the interpreter's pieces with --fetch-interpreter.",
+                "--live-interpret: the {} is not in {}. Fetch the interpreter's pieces with --fetch-interpreter --interpret-to {}.",
                 piece.name,
-                folder.display()
+                folder.display(),
+                to.code()
             );
         }
+        controls.interpreter.set_to(to);
+        controls
+            .interpreter
+            .set_speaker(usize::from(args.interpret_voice) - 1);
         controls.interpreter.set_on(true);
     }
     let interpreter = controls.interpreter.clone();
@@ -584,12 +600,21 @@ fn run_live(args: &Args) -> Result<u8> {
 }
 
 /// Fetches the interpreter's pieces, telling how far it is.
-fn fetch_interpreter() -> Result<u8> {
+/// The language of `--interpret-to`.
+fn interpret_to(args: &Args) -> voice_isolator::interp::Language {
+    voice_isolator::interp::Language::parse(&args.interpret_to).unwrap_or_default()
+}
+
+fn fetch_interpreter(to: voice_isolator::interp::Language) -> Result<u8> {
     use voice_isolator::interp::pieces;
     let folder = pieces::folder();
-    let lacking = pieces::missing(&folder);
+    let lacking = pieces::missing(&folder, to);
     if lacking.is_empty() {
-        println!("the interpreter's pieces are in {}", folder.display());
+        println!(
+            "the interpreter's pieces ({}) are in {}",
+            to.code(),
+            folder.display()
+        );
         return Ok(0);
     }
     for piece in &lacking {
@@ -605,7 +630,7 @@ fn fetch_interpreter() -> Result<u8> {
     let flag = stop.clone();
     ctrlc::set_handler(move || flag.store(true, Ordering::Relaxed))?;
     let mut told = (String::new(), 0);
-    pieces::fetch_missing(&folder, &stop, &mut |p| {
+    pieces::fetch_missing(&folder, to, &stop, &mut |p| {
         let tenth = (10 * p.done / p.total.max(1)) as usize;
         let state = format!(
             "{}{}",
@@ -617,7 +642,11 @@ fn fetch_interpreter() -> Result<u8> {
             told = (state, tenth);
         }
     })?;
-    println!("the interpreter's pieces are in {}", folder.display());
+    println!(
+        "the interpreter's pieces ({}) are in {}",
+        to.code(),
+        folder.display()
+    );
     Ok(0)
 }
 
@@ -627,7 +656,7 @@ fn run(args: Args) -> Result<u8> {
         return Ok(0);
     }
     if args.fetch_interpreter {
-        return fetch_interpreter();
+        return fetch_interpreter(interpret_to(&args));
     }
     if args.live {
         return run_live(&args);

@@ -391,6 +391,20 @@ impl Gui {
                     voice: 8.0,
                 });
             }
+            "interpreter-ja" => {
+                gui.want_running = true;
+                gui.interpreter.on = true;
+                gui.interpreter.to = voice_isolator::interp::Language::Japanese;
+                gui.interpreter.posed = Some(voice_isolator::interp::Report {
+                    stage: voice_isolator::interp::Stage::Ready,
+                    heard: "Hoje eu quero mostrar como funciona o novo sistema.".into(),
+                    said: "今日は、新しいシステムの仕組みをご紹介します。".into(),
+                    sentences: 3,
+                    dropped: 0,
+                    waiting: 0.0,
+                    voice: 8.0,
+                });
+            }
             "waiting" => {
                 gui.want_running = true;
                 gui.input = MICROPHONE.into();
@@ -449,7 +463,7 @@ impl Gui {
     /// frame, since nothing is running to report it.
     fn pose(&mut self) {
         match self.demo.as_deref() {
-            Some("running" | "interpreter") => {
+            Some("running" | "interpreter" | "interpreter-ja") => {
                 self.phase = Phase::Running(Box::new(LiveInfo {
                     input: "Microphone (Wireless Headset)".into(),
                     input_rate: 48_000,
@@ -582,6 +596,20 @@ impl Gui {
                 "engine" => self.engine = EngineKind::parse(value).unwrap_or_default(),
                 "listen" => self.listen = value == "1",
                 "interpret" => self.interpreter.on = value == "1",
+                "interpret_to" => {
+                    if let Some(to) = voice_isolator::interp::Language::parse(value) {
+                        self.interpreter.to = to;
+                    }
+                }
+                "interpret_voice" => {
+                    if let Some(speaker) = value
+                        .parse()
+                        .ok()
+                        .filter(|s| *s < voice_isolator::interp::SPEAKERS)
+                    {
+                        self.interpreter.speaker = speaker;
+                    }
+                }
                 // kept even while the device is away: a headset comes back
                 "listen_device" => self.listen_device = value.to_string(),
                 "listen_volume" => {
@@ -636,7 +664,12 @@ impl Gui {
             self.listen_volume,
             self.last_input
         );
-        text.push_str(&format!("interpret={}\n", u8::from(self.interpreter.on)));
+        text.push_str(&format!(
+            "interpret={}\ninterpret_to={}\ninterpret_voice={}\n",
+            u8::from(self.interpreter.on),
+            self.interpreter.to.code(),
+            self.interpreter.speaker
+        ));
         text.push_str(&self.options.lines());
         let path_text = |p: &Option<PathBuf>| {
             p.as_ref()
@@ -990,6 +1023,10 @@ impl Gui {
     /// recording, and must not come out of the headset.
     fn apply_controls(&mut self) {
         let interpret = self.interpreter_wanted();
+        self.controls.interpreter.set_to(self.interpreter.to);
+        self.controls
+            .interpreter
+            .set_speaker(self.interpreter.speaker);
         self.controls.interpreter.set_on(interpret);
         self.controls.set_muted(self.muted);
         self.controls.set_bypass(self.bypass);
@@ -2822,6 +2859,7 @@ mod tests {
             "options",
             "files",
             "interpreter",
+            "interpreter-ja",
         ] {
             let mut g = Gui::for_a_picture(pose.to_string());
             for portuguese in [true, false] {
@@ -2830,7 +2868,7 @@ mod tests {
             }
             assert!(g.session.is_none() && g.notices.is_empty());
             match pose {
-                "running" | "interpreter" => {
+                "running" | "interpreter" | "interpreter-ja" => {
                     assert!(matches!(g.phase, Phase::Running(_)) && g.busy())
                 }
                 "waiting" => assert!(matches!(g.phase, Phase::Waiting(_)) && g.busy()),
@@ -3012,6 +3050,39 @@ mod tests {
         assert!(!again.interpreter.on);
         again.read_settings(&with(true, &full).settings_text());
         assert!(again.interpreter.on);
+        // the language and its voice too, and the session is told of both
+        use voice_isolator::interp::{Language, DEFAULT_SPEAKER};
+        assert_eq!(
+            (again.interpreter.to, again.interpreter.speaker),
+            (Language::English, DEFAULT_SPEAKER)
+        );
+        let mut japanese = with(true, &full);
+        japanese.interpreter.to = Language::Japanese;
+        japanese.interpreter.speaker = 2;
+        japanese.apply_controls();
+        let board = &japanese.controls.interpreter;
+        assert_eq!((board.to(), board.speaker()), (Language::Japanese, 2));
+        again.read_settings(&japanese.settings_text());
+        assert_eq!(
+            (again.interpreter.to, again.interpreter.speaker),
+            (Language::Japanese, 2)
+        );
+        // what is not a language, or a voice it has, changes nothing
+        again.read_settings("interpret_to=xx\ninterpret_voice=99\n");
+        assert_eq!(
+            (again.interpreter.to, again.interpreter.speaker),
+            (Language::Japanese, 2)
+        );
+        // what is to fetch is the chosen language's, asked again when it
+        // changes
+        let mut lacking = with(true, &empty);
+        let english = lacking.interpreter.missing();
+        lacking.interpreter.to = Language::Japanese;
+        let japanese = lacking.interpreter.missing();
+        assert_eq!(
+            (english.div_ceil(1 << 20), japanese.div_ceil(1 << 20)),
+            (681, 851)
+        );
         for dir in [full, empty] {
             let _ = std::fs::remove_dir_all(dir);
         }

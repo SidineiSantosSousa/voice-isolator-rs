@@ -2,9 +2,11 @@
 //! another language, a sentence at a time.
 //!
 //! A voice detector cuts the microphone into stretches of speech; a speech
-//! recognizer writes each one down; a translator turns the text into the
-//! other language; a voice speaks it, with the voice of the person, taken
-//! from a few seconds of their own speech. Each is a model run on the CPU
+//! recognizer writes each one down; a translator turns the text into
+//! English, and a second one, for Japanese, turns the English into it; a
+//! voice speaks it: in English with the voice of the person, taken from a
+//! few seconds of their own speech, in Japanese with one of the voices the
+//! model comes with. Each is a model run on the CPU
 //! by ONNX Runtime, through sherpa-onnx (`sherpa`) or directly
 //! (`translate`); none is part of the program (`pieces`), and all are
 //! loaded when the interpreter is turned on.
@@ -23,7 +25,7 @@ pub mod unigram;
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -46,6 +48,39 @@ const VOICE_SECONDS: usize = 8;
 const BACKLOG_SECONDS: usize = 20;
 /// The pause after a sentence, in seconds.
 const PAUSE: f64 = 0.25;
+
+/// The voices the voice of a language without the person's own comes
+/// with (Supertonic 3): five of women, then five of men, by their pitch
+/// (199 to 269 Hz, and 93 to 156 Hz, on one sentence).
+pub const SPEAKERS: usize = 10;
+/// The one taken when none is chosen: the one of the library's example.
+pub const DEFAULT_SPEAKER: usize = 6;
+
+/// The language the interpreter speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Language {
+    /// With the person's own voice.
+    #[default]
+    English,
+    /// Through English, with a preset voice.
+    Japanese,
+}
+
+impl Language {
+    pub const ALL: [Language; 2] = [Language::English, Language::Japanese];
+
+    /// As settings and the command line name it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Language::English => "en",
+            Language::Japanese => "ja",
+        }
+    }
+
+    pub fn parse(code: &str) -> Option<Language> {
+        Language::ALL.into_iter().find(|l| l.code() == code)
+    }
+}
 
 /// Where the interpreter is.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -80,10 +115,34 @@ pub struct Report {
 #[derive(Debug, Default)]
 pub struct Board {
     on: AtomicBool,
+    /// The language spoken, as its place in `Language::ALL`.
+    to: AtomicU8,
+    /// The preset voice, for a language spoken with one.
+    speaker: AtomicUsize,
     report: Mutex<Report>,
 }
 
 impl Board {
+    /// The language to speak: a running interpreter is made again for it.
+    pub fn set_to(&self, to: Language) {
+        let at = Language::ALL.iter().position(|l| *l == to).unwrap_or(0);
+        self.to.store(at as u8, Ordering::Relaxed);
+    }
+
+    pub fn to(&self) -> Language {
+        let at = self.to.load(Ordering::Relaxed) as usize;
+        Language::ALL.get(at).copied().unwrap_or_default()
+    }
+
+    /// The preset voice the next sentence is said with.
+    pub fn set_speaker(&self, speaker: usize) {
+        self.speaker.store(speaker, Ordering::Relaxed);
+    }
+
+    pub fn speaker(&self) -> usize {
+        self.speaker.load(Ordering::Relaxed)
+    }
+
     pub fn set_on(&self, on: bool) {
         self.on.store(on, Ordering::Relaxed);
     }
@@ -116,12 +175,15 @@ pub struct Interpreter {
     speech: Arc<Mutex<VecDeque<f32>>>,
     board: Arc<Board>,
     rate: usize,
+    to: Language,
 }
 
 impl Interpreter {
-    /// Starts it for a session at `rate`: its models are read by its own
-    /// thread, and until they are the session sends what it would without it.
+    /// Starts it for a session at `rate`, to speak the language the board
+    /// names now: its models are read by its own thread, and until they are
+    /// the session sends what it would without it.
     pub fn start(folder: PathBuf, rate: usize, board: Arc<Board>) -> Interpreter {
+        let to = board.to();
         let (tx, rx) = mpsc::channel();
         let speech = Arc::new(Mutex::new(VecDeque::new()));
         board.change(|r| {
@@ -134,7 +196,7 @@ impl Interpreter {
         let spawned = std::thread::Builder::new()
             .name("interpreter".into())
             .spawn(move || {
-                if let Err(e) = work(&folder, rate, rx, &queue, &for_thread) {
+                if let Err(e) = work(&folder, to, rate, rx, &queue, &for_thread) {
                     for_thread.change(|r| r.stage = Stage::Failed(format!("{e:#}")));
                 }
             });
@@ -146,7 +208,13 @@ impl Interpreter {
             speech,
             board,
             rate,
+            to,
         }
+    }
+
+    /// The language it was started for.
+    pub fn to(&self) -> Language {
+        self.to
     }
 
     /// Takes what the session would send and gives what it sends instead:
@@ -256,12 +324,13 @@ fn says_something(text: &str) -> bool {
 
 fn work(
     folder: &Path,
+    to: Language,
     rate: usize,
     heard: Receiver<Vec<f32>>,
     speech: &Mutex<VecDeque<f32>>,
     board: &Board,
 ) -> Result<()> {
-    let lacking = pieces::missing(folder);
+    let lacking = pieces::missing(folder, to);
     if let Some(piece) = lacking.first() {
         return Err(anyhow!("the {} is not in {}", piece.name, folder.display()));
     }
@@ -272,7 +341,16 @@ fn work(
     let recognizer = Recognizer::parakeet(&library, &layout.asr, threads)?;
     let environment = onnxruntime(&layout.lib.join(sherpa::onnxruntime_file()))?;
     let mut translator = Translator::load(&environment, &layout.mt, threads)?;
-    let voice = Voice::pocket(&library, &layout.tts, threads)?;
+    // Japanese is reached through English: a second translator, and a
+    // voice of the model's own
+    let mut second = match to {
+        Language::English => None,
+        Language::Japanese => Some(Translator::load(&environment, &layout.mt_ja, threads)?),
+    };
+    let voice = match to {
+        Language::English => Voice::pocket(&library, &layout.tts, threads)?,
+        Language::Japanese => Voice::supertonic(&library, &layout.tts_ja, threads, to.code())?,
+    };
     let mut own = OwnVoice::open(&layout.own_voice);
     let mut to_detector = StreamResampler::new(rate, RATE as usize);
     board.change(|r| {
@@ -289,7 +367,10 @@ fn work(
             if !says_something(&text) {
                 continue;
             }
-            let said = translator.translate(&text)?;
+            let mut said = translator.translate(&text)?;
+            if let Some(second) = &mut second {
+                said = second.translate(&said)?;
+            }
             if !says_something(&said) {
                 continue;
             }
@@ -302,8 +383,9 @@ fn work(
                 });
                 continue;
             }
-            // with their voice so far: the stretch itself, at the very first
-            let spoken = voice.speak(&said, &own.samples, RATE, &mut |_| true)?;
+            // with their voice so far (the stretch itself, at the very
+            // first), or with the preset voice chosen now
+            let spoken = voice.speak(&said, &own.samples, RATE, board.speaker(), &mut |_| true)?;
             let mut at_rate = resample(&spoken, voice.rate() as usize, rate);
             at_rate.extend(std::iter::repeat_n(0.0, (PAUSE * rate as f64) as usize));
             speech
@@ -324,6 +406,21 @@ fn work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_language_is_named_by_its_code_and_kept_by_the_board() {
+        for language in Language::ALL {
+            assert_eq!(Language::parse(language.code()), Some(language));
+        }
+        assert_eq!(Language::parse("xx"), None);
+        let board = Board::default();
+        assert_eq!((board.to(), board.speaker()), (Language::English, 0));
+        board.set_to(Language::Japanese);
+        board.set_speaker(7);
+        assert_eq!((board.to(), board.speaker()), (Language::Japanese, 7));
+        const { assert!(DEFAULT_SPEAKER < SPEAKERS) };
+        assert!(says_something("おはようございます。"));
+    }
 
     #[test]
     fn a_cough_is_not_a_sentence() {

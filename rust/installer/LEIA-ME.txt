@@ -47,16 +47,20 @@ Como usar
   da GPU) ou Economico (cerca de um quarto), com o mesmo resultado.
   "Qualidade" mostra Maxima: com o Voice Isolator um arquivo e sempre
   isolado na qualidade maxima (o modelo offline, com o arquivo inteiro).
-- "Interprete (ingles)", ao lado de Silenciar e Desvio: com a sessao ativa,
-  o que voce fala em portugues sai em ingles, falado com a sua propria voz,
-  uma frase de cada vez, um a dois segundos depois de voce parar de falar.
+- "Interprete", ao lado de Silenciar e Desvio, com o idioma ao lado
+  (ingles ou japones): com a sessao ativa, o que voce fala em portugues
+  sai no idioma escolhido, uma frase de cada vez, um a dois segundos
+  depois de voce parar de falar (dois a tres em japones).
   A sua voz original nao e enviada enquanto ele estiver ligado.
-  Na primeira vez a janela pede para baixar os modelos do interprete
-  (681 MB de download, cerca de 1 GB no disco, de outros projetos; botao
-  "Baixar"). Tudo roda neste computador,
-  na CPU. A voz e aprendida dos primeiros 8 s que voce fala e fica guardada
-  aqui; "Esquecer minha voz" apaga. Use fones: se o ingles tocar em caixas
-  de som, o microfone ouve e traduz de novo.
+  Em ingles a traducao e falada com a sua propria voz, aprendida dos
+  primeiros 8 s que voce fala e guardada neste computador ("Esquecer
+  minha voz" apaga). Em japones ela e falada por uma voz pronta, que
+  voce escolhe em "Voz" (5 femininas e 5 masculinas).
+  Na primeira vez a janela pede para baixar os modelos do interprete,
+  de outros projetos (botao "Baixar"): 681 MB para o ingles, e mais
+  264 MB para o japones; no disco ocupam cerca de uma vez e meia isso.
+  Tudo roda neste computador, na CPU. Use fones: se a traducao tocar em
+  caixas de som, o microfone ouve e traduz de novo.
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz
