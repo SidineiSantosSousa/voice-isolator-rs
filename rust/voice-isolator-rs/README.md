@@ -13,7 +13,8 @@ cargo build --release
 ```
 
 No GPU SDK is needed to build. On Windows without Visual Studio, use the GNU toolchain
-(`rustup default stable-x86_64-pc-windows-gnu`).
+(`rustup default stable-x86_64-pc-windows-gnu`) with a MinGW-w64 `gcc` on the PATH (WinLibs, for example): some
+dependencies compile C.
 
 ## Compared with the original
 

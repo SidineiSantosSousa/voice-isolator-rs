@@ -49,7 +49,7 @@ Benchmark = "https://github.com/inworld-ai/voice-isolator/blob/main/bench/README
 # Keep image paths local on GitHub; only the package description uses public URLs.
 [tool.hatch.metadata.hooks.fancy-pypi-readme]
 content-type = "text/markdown"
-fragments = [{ path = "README.md" }]
+fragments = [{ path = "README.inworld.md" }]
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '(src|srcset)="docs/assets/'
@@ -60,7 +60,7 @@ packages = ["src/inworld"]
 
 # Source distributions contain the inference package and its public documentation.
 [tool.hatch.build.targets.sdist]
-only-include = ["src", "pyproject.toml", "README.md", "MODEL_CARD.md", "LICENSE", "NOTICE",
+only-include = ["src", "pyproject.toml", "README.inworld.md", "MODEL_CARD.md", "LICENSE", "NOTICE",
                 "docs/assets"]
 
 [tool.yapf]

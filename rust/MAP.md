@@ -2,7 +2,7 @@
 
 Goal: a standalone Rust library and `voice-isolate` binary that isolates voices like the Python package,
 on the CPU or an AMD GPU through ROCm/HIP, and can serve as a live noise-suppressed microphone.
-Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-024).
+Decisions: [DECISIONS.md](DECISIONS.md) (ADR-001 to ADR-026).
 Third-party models of the light engines: [THIRD_PARTY.md](THIRD_PARTY.md).
 Optimisation log: [optimisation/PLAN.md](optimisation/PLAN.md), ceilings in [optimisation/THEORY.md](optimisation/THEORY.md).
 Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`rust-anything analyze --whole-app`).
@@ -26,6 +26,7 @@ Plan source: [research/analyze-whole-app.md](research/analyze-whole-app.md) (`ru
 | light engines (new, ADR-017): DTLN, DeepFilterNet3 | `engine.rs`, `dtln.rs`, `onnx.rs`, `dfn.rs`, `kernels.hip::dtln_*` | done | `tests/dtln.rs` (against the published graphs run by tract, and GPU against CPU); live sessions on the integrated GPU and the CPU; cable recordings |
 | quality settings of a live session (new, ADR-021) | `live.rs::GpuUse`, `windowed.rs`, `engine.rs` | done | `tests/windowed.rs` (the stream against the whole-clip render), unit tests of the window's bookkeeping and of the playback queue, `examples/quality_probe.rs` (what each setting buys), sessions in the window and from the command line |
 | Files page: isolating recordings and videos dropped on the window or picked, with the Voice Isolator, DTLN or DeepFilterNet3 (new, ADR-024) | `gui/{files,files_page,naming,dialog}.rs`, `audio.rs::load_audio_observed`, `opus_dec.rs`, `model.rs::enhance_observed`, `isolator.rs::isolate_observed` | done | `tests/media.rs` (MP4 and MKV with video first, M4A, HE-AAC, Ogg Opus, Opus in WebM, progress and stop); `tests/observed.rs` (bit for bit against `isolate`); unit tests of names, writing and the page in both languages; the window's check on real files with the model |
+| interpreter (new, ADR-025, ADR-026): what is said comes out translated and spoken, a sentence at a time, in English with the speaker's own voice or in Japanese with a preset one | `interp.rs`, `interp/{pieces,sherpa,sherpa_sys,translate,unigram}.rs`, `gui/interpreter.rs`, `live.rs` | done | unit tests; `tests/interp.rs` with the real pieces and one synthetic recording in Portuguese (the English heard back by the recognizer, the Japanese checked as text); `examples/interp_probe.rs` for each stage and its time; one live session from the command line, in English |
 | the window as a tray application (new, ADR-023): tray icon and menu, one copy, start with Windows, waiting for devices, recovery, mute / bypass / hotkeys, strength, listening, log | `gui.rs`, `gui/{shell,win,icon,options,startup,supervise,notify,log}.rs`, `live.rs::{LiveControls,shape,Monitor}`, `winmic.rs::close_asked` | done | unit tests (settings of 1.1.0, the `Run` command line, the calendar of tries, the mix at 100 %, the options page in both languages); the scripts of `tests/tray/`, which drive the program on Windows without a session (hidden start, shown by the icon, second copy, registry value, hotkeys, log, request to close); what needs a person is the checklist of ADR-023 |
 | "noise removed" meter (new, ADR-022) | `live.rs::Removed`, `engine.rs::Stream::lead_samples`, `gui.rs` | done | unit test of the alignment; `examples/engine_file.rs` on each engine against the level of the recording's pauses; a picture of the window |
 | DeepFilterNet3 on a GPU (new, ADR-020) | `dfn_net.rs`, `dfn.rs`, `onnx.rs`, `kernels.hip::dfn_*`, `cpu.rs::dfn_*` | done | `tests/dfn.rs` (audio and estimate against the authors' library frame by frame, GPU against CPU, pieces of any size); a session in the window on the integrated GPU |
@@ -102,9 +103,12 @@ second pass have not been re-checked by a third.
   exactly the model's render, so what remains to judge is how the model sounds on this microphone.
 - A real sign-out or shutdown during `--as-microphone` was not performed: the handler was exercised by sending
   it the message Windows sends, and the recovery at the next start by killing the process.
-- Live sessions were 20 s long at most: hours-long runs (clock drift between the devices, the window boundaries
+- Live sessions with a microphone were 20 s long at most: hours-long runs (clock drift between the devices, the window boundaries
   every 6 s) are untested.
 - The overload behaviour (a processor slower than real time) was reasoned through and unit-tested in its
   parts, not provoked on real hardware.
+- The interpreter was tried with one synthetic recording in Portuguese. Its Japanese speech was not heard by a
+  recognizer or by a person, and the window with a live session and the interpreter on was not run (ADR-025,
+  ADR-026).
 - CPU streaming is 2.6 times slower than real time on 16 threads (1.2 times faster than the original package
   on the same CPU, `benchmark/README.md`, ADR-019); the GPU is the realtime route.

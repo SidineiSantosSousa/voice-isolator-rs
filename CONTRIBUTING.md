@@ -2,7 +2,7 @@
 
 This repository holds the inference package and the VIBE evaluation harness.
 Training code and the dataset builder are not included.
-Start with [README.md](README.md) for usage, [bench/README.md](bench/README.md) for evaluation and [AGENTS.md](AGENTS.md) for the coding conventions.
+Start with [README.inworld.md](README.inworld.md) for usage, [bench/README.md](bench/README.md) for evaluation and [AGENTS.md](AGENTS.md) for the coding conventions.
 
 ## Development setup
 

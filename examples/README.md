@@ -20,7 +20,7 @@ jupyter lab examples/audio_cleanup.ipynb
 
 It also runs in Colab or any other Jupyter environment without a clone: it then installs the package from PyPI and downloads the sample.
 
-A GPU is optional. See [Hardware](../README.md#hardware) for what the model is tested on.
+A GPU is optional. See [Hardware](../README.inworld.md#hardware) for what the model is tested on.
 
 ## The smallest reusable code
 
@@ -37,4 +37,4 @@ voice_isolation.save_audio("clean.wav", voice, sample_rate)
 
 From a terminal, `voice-isolate noisy.wav clean.wav` does the same and also writes the removed background.
 
-For live audio, see [Streaming](../README.md#streaming) and the [interactive demo](../demo/README.md).
+For live audio, see [Streaming](../README.inworld.md#streaming) and the [interactive demo](../demo/README.md).

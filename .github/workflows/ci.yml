@@ -90,7 +90,7 @@ jobs:
           python -m pip --isolated --python "${RUNNER_TEMP}/build" install \
             --require-hashes --only-binary=:all: --index-url https://pypi.org/simple \
             -r .github/requirements/build.txt
-          sha256sum README.md > "${RUNNER_TEMP}/readme.sha256"
+          sha256sum README.inworld.md > "${RUNNER_TEMP}/readme.sha256"
           "${RUNNER_TEMP}/build/bin/python" -m build --no-isolation
           sha256sum --check "${RUNNER_TEMP}/readme.sha256"
           "${RUNNER_TEMP}/build/bin/python" -m twine check --strict dist/*
@@ -106,7 +106,7 @@ jobs:
           import zipfile
 
           package = "voice_isolation"
-          readme = pathlib.Path("README.md").read_text(encoding="utf-8")
+          readme = pathlib.Path("README.inworld.md").read_text(encoding="utf-8")
           images = re.findall(r'(?:src|srcset)="([^"]*docs/assets/[^"]+)"', readme)
           assert images and all(path.startswith("docs/assets/") for path in images), (
               "Repository README images must use relative paths", images)
@@ -115,7 +115,7 @@ jobs:
               r'\1="https://raw.githubusercontent.com/inworld-ai/voice-isolator/main/docs/assets/',
               readme)
           # Hatchling includes the public VCS ignore file as build metadata.
-          allowed = {"src", "pyproject.toml", "README.md", "MODEL_CARD.md",
+          allowed = {"src", "pyproject.toml", "README.inworld.md", "MODEL_CARD.md",
                      "LICENSE", "NOTICE", "PKG-INFO", ".gitignore"}
           (source,) = pathlib.Path("dist").glob("*.tar.gz")
           with tarfile.open(source) as archive:
@@ -128,7 +128,7 @@ jobs:
               assert not unexpected, f"unexpected source archive files: {sorted(unexpected)}"
               assert f"src/inworld/{package}/__init__.py" in files
               assert "src/inworld/__init__.py" not in files
-              assert archive.extractfile(files["README.md"]).read().decode("utf-8") == readme
+              assert archive.extractfile(files["README.inworld.md"]).read().decode("utf-8") == readme
               assert all(path in files for path in images), "README image missing from sdist"
               source_description = email.parser.Parser().parsestr(
                   archive.extractfile(files["PKG-INFO"]).read().decode("utf-8")).get_payload()

@@ -8,7 +8,7 @@ This file serves two tasks:
   the contributor setup, with development and evaluation extras a user does not need.
 - **Changing this repository:** read every section before that one first.
   [CONTRIBUTING.md](CONTRIBUTING.md) covers setup and validation;
-  [README.md](README.md) covers usage.
+  [README.inworld.md](README.inworld.md) covers usage.
 
 `CLAUDE.md` imports this file, and `.claude/skills/` links to `.agents/skills/`.
 
@@ -200,7 +200,7 @@ This writes the voice to `sample_14_clean.wav` and the removed background to
 
 For a recording they give you, run the same command with their file and an
 output name beside it. Options are in the
-[README](README.md#quick-start).
+[README](README.inworld.md#quick-start).
 
 ### 5. Finish
 
