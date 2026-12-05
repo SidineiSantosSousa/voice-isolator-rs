@@ -640,6 +640,7 @@ impl Gui {
             self.files.processor.clone(),
             self.files.background,
             self.files.folder.clone(),
+            self.files.pace,
         );
         egui::Grid::new("files settings")
             .num_columns(2)
@@ -705,28 +706,32 @@ impl Gui {
                             ui.selectable_value(&mut self.files.pace, choice, label);
                         }
                     });
-                    let unit = if on_gpu { "GPU" } else { "CPU" };
-                    ui.small(match self.files.pace {
-                        Pace::Fastest => format!(
-                            "{} {unit} {}",
-                            self.tr("toda a", "the whole"),
-                            self.tr("enquanto isola: termina antes", "while isolating: done soonest")
+                    // on the CPU the light models use one thread and the Voice
+                    // Isolator a few: the rests are told, not a share of it
+                    ui.small(match (self.files.pace, on_gpu) {
+                        (Pace::Fastest, true) => self.tr(
+                            "toda a GPU enquanto isola: termina antes",
+                            "the whole GPU while isolating: done soonest",
                         ),
-                        Pace::Balanced => format!(
-                            "{} {unit}{}",
-                            self.tr("cerca de metade da", "about half the"),
-                            self.tr(
-                                ": leva umas duas vezes mais",
-                                ": takes about twice as long"
-                            )
+                        (Pace::Balanced, true) => self.tr(
+                            "cerca de metade da GPU: leva umas duas vezes mais",
+                            "about half the GPU: takes about twice as long",
                         ),
-                        Pace::Economy => format!(
-                            "{} {unit}{}",
-                            self.tr("cerca de um quarto da", "about a quarter of the"),
-                            self.tr(
-                                ": leva umas quatro vezes mais",
-                                ": takes about four times as long"
-                            )
+                        (Pace::Economy, true) => self.tr(
+                            "cerca de um quarto da GPU: leva umas quatro vezes mais",
+                            "about a quarter of the GPU: takes about four times as long",
+                        ),
+                        (Pace::Fastest, false) => self.tr(
+                            "sem pausas enquanto isola: termina antes",
+                            "no rests while isolating: done soonest",
+                        ),
+                        (Pace::Balanced, false) => self.tr(
+                            "descansa metade do tempo: leva umas duas vezes mais",
+                            "rests half the time: takes about twice as long",
+                        ),
+                        (Pace::Economy, false) => self.tr(
+                            "descansa três quartos do tempo: leva umas quatro vezes mais",
+                            "rests three quarters of the time: takes about four times as long",
                         ),
                     });
                 });
@@ -734,6 +739,30 @@ impl Gui {
                 self.files
                     .pace_now
                     .store(self.files.pace as u8, Ordering::Relaxed);
+                ui.end_row();
+
+                // told, not chosen: nothing isolates a file better than the
+                // offline model's one pass (examples/file_quality_probe.rs)
+                ui.label(self.tr("Qualidade", "Quality"));
+                ui.vertical(|ui| {
+                    let voice_isolator = self.files.engine == EngineKind::VoiceIsolator;
+                    ui.label(if voice_isolator {
+                        self.tr("Máxima", "Maximum")
+                    } else {
+                        self.tr("Leve", "Light")
+                    });
+                    ui.small(if voice_isolator {
+                        self.tr(
+                            "sempre, em arquivos: o modelo offline vê o arquivo inteiro",
+                            "always, for files: the offline model sees the whole file",
+                        )
+                    } else {
+                        self.tr(
+                            "para a máxima, escolha o modelo Voice Isolator",
+                            "for the maximum, choose the Voice Isolator model",
+                        )
+                    });
+                });
                 ui.end_row();
 
                 ui.label(self.tr("Salvar em", "Save to"));
@@ -748,7 +777,8 @@ impl Gui {
                             .to_string(),
                     };
                     // room left for the buttons beside it when it is short
-                    let room = (ui.available_width() - 240.0).max(120.0);
+                    // room for the first button beside it; the second wraps
+                    let room = (ui.available_width() - 130.0).max(120.0);
                     // a long folder keeps its end, which tells folders apart
                     let font = egui::TextStyle::Body.resolve(ui.style());
                     let short = tail_that_fits(&shown, |text| {
@@ -807,6 +837,7 @@ impl Gui {
             self.files.processor.clone(),
             self.files.background,
             self.files.folder.clone(),
+            self.files.pace,
         );
         if after != before {
             self.save_settings();

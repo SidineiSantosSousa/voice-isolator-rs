@@ -698,3 +698,41 @@ isolation's own time went from about 1 s to about 1.7 s and 4.7 s on the RX 7900
 at each step, so a change applies to the file being isolated; it is saved as `files_gpu_use`. Checks: the
 settings round trip; the Ogg layouts above in `tests/media.rs` (each fails without its fix); the folder
 shortening by a unit test.
+
+**A quality mode for files, asked for and measured.** The live page's **GPU use** has *Quality* and *Max
+quality*; the same was asked for the Files page. On the live page they spend delay on quality (20 ms of
+look-ahead; the offline model over a sliding window, 0.8 s behind). A file has no delay to spend: it is
+already isolated by the offline model with the whole file in view, above the live *Max quality*. What
+could still be turned was measured (`examples/file_quality_probe.rs`: 18 mixes of clean speech with the
+demo's backgrounds at -5, 0 and 5 dB, 178 s, SI-SDR against the clean speech, RX 7900 XT):
+
+| Way | SI-SDR | Time |
+|---|---|---|
+| one pass, 12 s windows, 2 s overlap (the default) | 20.01 dB | 1x |
+| two passes / three passes | 19.99 / 19.96 dB | 2x / 3x |
+| 6 s overlap; 6 s windows; 30 s windows | 20.03; 20.01; 20.03 dB | about 1x |
+| mean of the render and one with the sign turned | 20.03 dB | 2x |
+| mean of 2, 4 and 8 renders moved by some seconds | 20.05, 20.03, 20.05 dB | 2x, 4x, 8x |
+
+Nothing is above the default by more than 0.04 dB, which no one hears, and extra passes are below it
+(the worst mix by 0.25 and 0.40 dB). A button that costs two to eight times the time for nothing would be
+a lie, so the page has a **Quality** row that tells instead of asking: *Maximum* with the Voice Isolator
+("always, for files: the offline model sees the whole file"), *Light* with DTLN and DeepFilterNet3.
+
+**From the third test of the installed program** (the GPU use row, the Ogg layouts, the window's look;
+outputs right again, bit for bit across the three paces, the time at about 1x, 1.9x and 3.7x and the GPU
+at about 74, 35 and 19 %). Found and fixed:
+- A click on **GPU use** was not saved until something else saved the settings: it is saved as it
+  changes, as the page's other choices are.
+- On the CPU the hint promised "the whole CPU" where DTLN uses one thread: the CPU hints speak of the
+  rests ("rests half the time").
+- Full-width letters in a name ("ＡＢＣ") came from the window's icon font, heavy and small beside the
+  kana: the system's fonts are asked before the icon font (a unit test holds the order).
+- Japanese and Chinese characters stood about 2 px below the line and Korean ones about 3.5 px: each font
+  has its own offset now (YaHei none, Malgun Gothic raised a tenth of an em), measured in the window
+  beside an "H".
+- **Save to**, with a long folder whose last parts are Japanese, showed its last part alone: the path has
+  the room up to the first button, and the second button wraps.
+- "Output path is a directory" named the path with two kinds of separators: one now.
+Left as they are: IMA and MS ADPCM WAV files decode a little differently from libsndfile (as ffmpeg's
+decoder does; the difference is below the codec's own error).

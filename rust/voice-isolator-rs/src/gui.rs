@@ -2253,7 +2253,7 @@ fn main() -> eframe::Result {
         .with_icon(Arc::new(picture))
         // a picture of the documentation shows the whole page
         .with_inner_size(if posed {
-            [560.0, 650.0]
+            [560.0, 690.0]
         } else {
             [540.0, 540.0]
         })

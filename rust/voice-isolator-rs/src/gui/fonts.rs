@@ -38,6 +38,18 @@ impl Script {
         }
     }
 
+    /// How far down its characters are moved, in ems, to stand on the line
+    /// of the window's letters. Measured in the window, beside an "H":
+    /// YaHei needs nothing, Malgun Gothic stands 0.1 em low without it,
+    /// Yu Gothic and MS Gothic high.
+    fn lowered(self, slot: usize) -> f32 {
+        match (self, slot) {
+            (Script::Cjk, 0) => 0.0,
+            (Script::Cjk, _) => 0.12,
+            (Script::Hangul, _) => -0.10,
+        }
+    }
+
     fn key(self, slot: usize) -> String {
         let name = match self {
             Script::Cjk => "cjk",
@@ -78,7 +90,8 @@ pub struct Fallbacks {
     asked: Vec<Script>,
     /// The fonts read, by key: read once and kept for the life of the
     /// program, as egui keeps them, so never twice in memory.
-    loaded: Vec<(String, &'static [u8], u32)>,
+    /// (key, bytes, index in a collection, ems moved down.)
+    loaded: Vec<(String, &'static [u8], u32, f32)>,
     /// The jobs whose names were looked at: ids below this one.
     pub checked: usize,
 }
@@ -107,6 +120,7 @@ impl Fallbacks {
                         script.key(slot),
                         Box::leak(bytes.into_boxed_slice()),
                         index,
+                        script.lowered(slot),
                     ));
                     added = true;
                 }
@@ -119,15 +133,22 @@ impl Fallbacks {
 
     fn definitions(&self) -> egui::FontDefinitions {
         let mut fonts = egui::FontDefinitions::default();
-        for (key, bytes, index) in &self.loaded {
+        for (key, bytes, index, lowered) in &self.loaded {
             let mut data = egui::FontData::from_static(bytes);
             data.index = *index;
-            // these fonts sit higher on the line than the window's own
-            data.tweak.y_offset_factor = 0.12;
+            data.tweak.y_offset_factor = *lowered;
             fonts.font_data.insert(key.clone(), data);
-            // after the window's own fonts: only what they lack comes from it
+            // after the window's letters and emoji: only what they lack comes
+            // from it. Before its icon font, though, which has full-width
+            // letters and digits ("ＡＢＣ") of its own, heavy and small
+            // beside the kana of a name
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push(key.clone());
+                let list = fonts.families.entry(family).or_default();
+                let at = list
+                    .iter()
+                    .position(|name| name == "emoji-icon-font")
+                    .unwrap_or(list.len());
+                list.insert(at, key.clone());
             }
         }
         fonts
@@ -148,6 +169,24 @@ fn read_font(files: &[(&str, u32)]) -> Option<(Vec<u8>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window's icon font has full-width letters of its own ("ＡＢＣ"),
+    /// heavy beside the kana of a name: a system font is asked first.
+    #[test]
+    fn a_system_font_is_asked_before_the_icon_font() {
+        let mut fallbacks = Fallbacks::default();
+        fallbacks.loaded.push((Script::Cjk.key(0), &[], 0, 0.0));
+        fallbacks.loaded.push((Script::Hangul.key(0), &[], 0, -0.1));
+        let fonts = fallbacks.definitions();
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let list = &fonts.families[&family];
+            let at = |name: &str| list.iter().position(|n| n == name).unwrap();
+            assert!(at("Ubuntu-Light") < at("system-cjk-0"), "{list:?}");
+            assert!(at("NotoEmoji-Regular") < at("system-cjk-0"), "{list:?}");
+            assert!(at("system-cjk-0") < at("system-hangul-0"), "{list:?}");
+            assert!(at("system-hangul-0") < at("emoji-icon-font"), "{list:?}");
+        }
+    }
 
     #[test]
     fn a_name_says_which_fonts_it_needs() {

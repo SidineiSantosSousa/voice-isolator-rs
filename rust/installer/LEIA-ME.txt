@@ -45,6 +45,8 @@ Como usar
   do original ou na pasta escolhida; nada e sobrescrito.
   "Uso da GPU" escolhe o ritmo: Mais rapido, Equilibrado (cerca de metade
   da GPU) ou Economico (cerca de um quarto), com o mesmo resultado.
+  "Qualidade" mostra Maxima: com o Voice Isolator um arquivo e sempre
+  isolado na qualidade maxima (o modelo offline, com o arquivo inteiro).
 - Na linha de comando: voice-isolate --help
 
 O que este instalador ja traz

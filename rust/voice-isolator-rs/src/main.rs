@@ -329,7 +329,13 @@ fn outputs(
             .flatten()
         {
             if Path::new(dst).is_dir() {
-                bail!("Output path is a directory: {dst}");
+                // a folder typed with '/' gets its files joined with '\\'
+                let shown = if cfg!(windows) {
+                    dst.replace('/', "\\")
+                } else {
+                    dst.to_string()
+                };
+                bail!("Output path is a directory: {shown}");
             }
             let key = path_key(dst);
             if let Some(src) = inputs.get(&key) {
